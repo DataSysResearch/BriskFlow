@@ -41,7 +41,7 @@ void ResultPartition::emit(Response&& data, int slot) const {
   // 首先调用 partition() 来触发训练样本收集（如果是冷启动阶段）
   // 这一步是必须的，因为 addTrainingSample() 在 partition() 内部被调用
   // 即使在广播模式下也需要调用以累积训练样本并触发训练
-  partitioner_->partition(data, output_channels_.size());
+  const size_t first_channel = partitioner_->partition(data, output_channels_.size());
   
   // 检查是否为广播模式（冷启动阶段）
   // 注意：isBroadcast() 可能在 partition() 调用后改变状态（训练完成后变为 false）
@@ -78,7 +78,7 @@ void ResultPartition::emit(Response&& data, int slot) const {
     }
   } else {
     // 单播模式：发送到单个目标分区
-    size_t channel_index = partitioner_->partition(data, output_channels_.size());
+    size_t channel_index = first_channel;
     pushWithRetry(output_channels_[channel_index], {std::move(data), slot});
   }
 }

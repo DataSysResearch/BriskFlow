@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 #include "operator/join_operator_methods/bruteforce_baseline.h"
 #include "operator/utils/join_method_registry.h"
 #include "compute_engine/simd_distance.h"
@@ -148,6 +149,7 @@ void BruteForceBaseline::close() {
 double BruteForceBaseline::computeSimilarity(
     const std::vector<float>& a, 
     const std::vector<float>& b) const {
+  NativeJoinBreakdown::Timer native_Distance(NativeJoinBreakdown::Distance);
     
     if (a.empty() || b.empty()) {
         return 0.0;

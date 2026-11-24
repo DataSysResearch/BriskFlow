@@ -479,7 +479,8 @@ void JoinConfigValidator::checkParameterRanges(
             std::to_string(config.hdr_projected_dim));
     }
 
-    if (config.hdr_projected_dim >= config.dimension && config.dimension > 0) {
+    if (config.algorithm != JoinAlgorithm::VSJOIN &&
+        config.hdr_projected_dim >= config.dimension && config.dimension > 0) {
         result.addError(
             "hdr_projected_dim (" + std::to_string(config.hdr_projected_dim) +
             ") should be less than dimension (" +
@@ -508,14 +509,6 @@ void JoinConfigValidator::checkDependencies(
         result.addWarning(
             "HDR-Tree requires PCA component to be trained before use. "
             "Make sure to call trainPCA() with sample data before processing.");
-    }
-
-    // VSJoin 依赖多个组件
-    if (config.algorithm == JoinAlgorithm::VSJOIN) {
-        result.addWarning(
-            "VSJoin requires PartitionCoordinator, AsyncCandidateGenerator, "
-            "and DistanceVerifier components. These will be created automatically "
-            "by JoinStrategyFactory.");
     }
 
     // S3J 需要自适应组件
@@ -726,11 +719,11 @@ void JoinConfigValidator::checkVSJoinConfig(
     }
 
     // 验证 rebuild_interval_ms: >= 1000ms
-    if (config.vsjoin_rebuild_interval_ms < 1000) {
+    if (config.vsjoin_rebuild_interval_ms < 0) {
         result.addError(
-            "vsjoin_rebuild_interval_ms must be >= 1000ms, got: " +
+            "vsjoin_rebuild_interval_ms must be non-negative, got: " +
             std::to_string(config.vsjoin_rebuild_interval_ms) + "ms. "
-            "Too frequent rebuilds may cause high CPU overhead.");
+            "Zero enables manual Global rebuilds.");
     }
 
     // 验证 rebuild_threshold: >= 100

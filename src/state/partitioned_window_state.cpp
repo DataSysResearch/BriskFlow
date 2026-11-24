@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 //
 // Created for sageFlow architecture refactoring - Phase 2
 //
@@ -31,6 +32,7 @@ PartitionedWindowState::getRecords(size_t subtask_index) const {
 
 std::vector<std::shared_ptr<const VectorRecord>> 
 PartitionedWindowState::getRecordsSnapshot(size_t subtask_index) const {
+  NativeJoinBreakdown::Timer native_StateSnapshot(NativeJoinBreakdown::StateSnapshot);
     std::shared_lock lock(mutexes_[subtask_index]);
     std::vector<std::shared_ptr<const VectorRecord>> snapshot;
     const auto& partition = partitions_[subtask_index];

@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 //
 // Created for sageFlow architecture refactoring - Phase 2
 // Task A-01: TwoTierWindowState 双层窗口状态
@@ -60,6 +61,7 @@ TwoTierWindowState::getRecords(size_t subtask_index) const {
 
 std::vector<std::shared_ptr<const VectorRecord>> 
 TwoTierWindowState::getRecordsSnapshot(size_t subtask_index) const {
+  NativeJoinBreakdown::Timer native_StateSnapshot(NativeJoinBreakdown::StateSnapshot);
     std::shared_lock lock(partitions_[subtask_index].mutex_);
     
     const auto& tier_pair = partitions_[subtask_index];
