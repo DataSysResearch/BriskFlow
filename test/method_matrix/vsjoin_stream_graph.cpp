@@ -5,7 +5,6 @@
 
 #include <chrono>
 #include <condition_variable>
-#include <cstring>
 #include <iostream>
 #include <mutex>
 #include <set>
@@ -18,9 +17,8 @@ constexpr int64_t kRows = 160;
 constexpr int64_t kWidth = 2;
 
 std::unique_ptr<VectorRecord> record(uint64_t uid, int64_t time, float value) {
-    auto raw = std::make_unique<char[]>(sizeof(value));
-    std::memcpy(raw.get(), &value, sizeof(value));
-    return std::make_unique<VectorRecord>(uid, time, 1, DataType::Float32, raw.release());
+    return std::make_unique<VectorRecord>(uid, time, 1, DataType::Float32,
+                                    reinterpret_cast<char*>(&value));
 }
 
 class Source : public DataStreamSource {

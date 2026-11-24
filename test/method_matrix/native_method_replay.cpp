@@ -22,9 +22,9 @@ using namespace sageFlow;
 using B=NativeJoinBreakdown;
 struct Task {Response response;int side;uint64_t enqueued;size_t input;};
 struct Queue {std::mutex mu;std::condition_variable cv;std::deque<Task> tasks;bool finished=false;};
-std::unique_ptr<VectorRecord> make_record(uint64_t uid,int64_t ts,const std::vector<float>& v){
- auto* raw=new char[v.size()*sizeof(float)];std::memcpy(raw,v.data(),v.size()*sizeof(float));
- return std::make_unique<VectorRecord>(uid,ts,v.size(),DataType::Float32,raw);
+std::unique_ptr<VectorRecord> make_record(uint64_t uid,int64_t ts,std::vector<float>& v){
+ return std::make_unique<VectorRecord>(uid,ts,v.size(),DataType::Float32,
+                                      reinterpret_cast<char*>(v.data()));
 }
 int main(int argc,char** argv){
  if(argc<11){std::cerr<<"dataset output method p threshold window k cold level pause_ms [global_type local_type]\n";return 2;}
@@ -51,8 +51,8 @@ int main(int argc,char** argv){
  if(argc>12)c.vsjoin_local_index_type=std::string(argv[12])=="ivf"?VSJoinIndexType::IVF:std::string(argv[12])=="hnsw"?VSJoinIndexType::HNSW:VSJoinIndexType::BRUTEFORCE;
  auto storage=std::make_shared<StorageManager>();auto cm=std::make_shared<ConcurrencyManager>(storage);
  std::unique_ptr<Function> f=std::make_unique<JoinFunction>("native-matrix",[](std::unique_ptr<VectorRecord>& l,std::unique_ptr<VectorRecord>& r){
-  auto* bytes=new char[16];uint64_t ids[2]={l->uid_,r->uid_};std::memcpy(bytes,ids,16);
-  return std::make_unique<VectorRecord>(l->uid_^r->uid_,std::max(l->timestamp_,r->timestamp_),2,DataType::Int64,bytes);
+  uint64_t ids[2]={l->uid_,r->uid_};
+  return std::make_unique<VectorRecord>(l->uid_^r->uid_,std::max(l->timestamp_,r->timestamp_),2,DataType::Int64,reinterpret_cast<char*>(ids));
  },dim);
  dynamic_cast<JoinFunction*>(f.get())->setWindow(window,1);
  B::reset(level);JoinMetrics::instance().reset();auto init_start=B::now();

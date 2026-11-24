@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <atomic>
 #include <barrier>
-#include <cstring>
 #include <cmath>
 #include <iostream>
 #include <mutex>
@@ -21,9 +20,8 @@ void require(bool condition) {
 }
 
 VSJoinLayeredWindow::Record makeRecord(uint64_t uid, int64_t time, float scalar) {
-    auto data = std::make_unique<char[]>(sizeof(scalar));
-    std::memcpy(data.get(), &scalar, sizeof(scalar));
-    return std::make_shared<VectorRecord>(uid, time, 1, DataType::Float32, data.release());
+    return std::make_shared<VectorRecord>(uid, time, 1, DataType::Float32,
+                                    reinterpret_cast<char*>(&scalar));
 }
 
 void checkBoundaries(VSJoinIndexType index) {
