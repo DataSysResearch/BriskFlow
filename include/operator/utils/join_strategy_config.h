@@ -152,6 +152,8 @@ struct JoinStrategyConfig {
     uint32_t lsh_seed = 42;            ///< 随机种子，确保可复现
     
     // ==================== VSJoin 参数 ====================
+    bool use_completed_watermarks = false;  ///< Shared join using explicit completed input watermarks.
+
     int vsjoin_multicast_k = 2;               ///< 边界向量多播到 k 个分区（推荐 2-3）
     int64_t vsjoin_rebuild_interval_ms = 5000;  ///< Global Index 重建间隔
     size_t vsjoin_rebuild_threshold = 1000;     ///< 触发重建的阈值

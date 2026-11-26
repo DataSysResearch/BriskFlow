@@ -507,6 +507,9 @@ static void loadFromTomlNode(JoinStrategyConfig& config, const toml::table& node
     if (auto ri = node["vsjoin_rebuild_interval_ms"].value<int64_t>()) {
         config.vsjoin_rebuild_interval_ms = *ri;
     }
+    if (auto enabled = node["use_completed_watermarks"].value<bool>()) {
+        config.use_completed_watermarks = *enabled;
+    }
     if (auto rt = node["vsjoin_rebuild_threshold"].value<int64_t>()) {
         config.vsjoin_rebuild_threshold = static_cast<size_t>(*rt);
     }

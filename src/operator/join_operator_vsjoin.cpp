@@ -2,10 +2,19 @@
 
 #include "execution/collector.h"
 #include "operator/join_operator_methods/vsjoin_components/layered_window.h"
+#include "operator/join_operator_methods/shared_join_window.h"
 #include "operator/join_metrics.h"
 #include "utils/metrics/native_join_breakdown.h"
 
 namespace sageFlow {
+
+void JoinOperator::advanceJoinWatermarks(int64_t left, int64_t right) {
+    if (shared_join_) {
+        shared_join_->advanceWatermarks(left, right);
+    } else {
+        advanceVSJoinWatermarks(left, right);
+    }
+}
 
 void JoinOperator::advanceVSJoinWatermarks(int64_t left, int64_t right) {
     if (!vsjoin_) {
@@ -21,10 +30,10 @@ bool JoinOperator::rebuildVSJoinGlobal() {
     return vsjoin_->rebuild();
 }
 
-void JoinOperator::applyVSJoin(Response&& input, int slot, Collector& collector,
+void JoinOperator::applyRecordWindowJoin(Response&& input, int slot, Collector& collector,
                               const RuntimeContext& context, uint64_t apply_enter_ns) {
     if (slot != left_slot_id_ && slot != right_slot_id_) {
-        throw std::invalid_argument("invalid VSJoin input slot");
+        throw std::invalid_argument("invalid join input slot");
     }
     const bool left = slot == left_slot_id_;
     VSJoinLayeredWindow::Record record(std::move(input.record_));
@@ -34,7 +43,9 @@ void JoinOperator::applyVSJoin(Response&& input, int slot, Collector& collector,
     VSJoinLayeredWindow::Matches matches;
     {
         MetricsTimer query(metrics.candidate_fetch_ns);
-        matches = vsjoin_->insertAndProbe(record, left ? 0 : 1, context.getSubtaskIndex());
+        const size_t side = left ? 0 : 1;
+        matches = vsjoin_ ? vsjoin_->insertAndProbe(record, side, context.getSubtaskIndex())
+                          : shared_join_->insertAndProbe(record, side);
     }
     metrics_increment(metrics.window_insert_count);
 

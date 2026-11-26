@@ -4,6 +4,7 @@ add_lib(
         join_operator.cpp
         join_operator_vsjoin.cpp
         join_operator_methods/vsjoin_components/layered_window.cpp
+        join_operator_methods/shared_join_window.cpp
         map_operator.cpp
         operator.cpp
         output_operator.cpp

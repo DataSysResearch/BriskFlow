@@ -14,6 +14,7 @@
 #include "operator/utils/join_strategy_factory.h"
 #include "operator/utils/join_config_validator.h"
 #include "operator/join_operator_methods/vsjoin_components/layered_window.h"
+#include "operator/join_operator_methods/shared_join_window.h"
 #include "execution/partitioner_factory.h"
 #include "execution/centroid_partitioner.h"
 #include "utils/monitoring.h"
@@ -557,7 +558,7 @@ void JoinOperator::executeJoinForCandidatesWithLockHeld(
 }
 
 auto JoinOperator::apply(Response&& record, int slot, Collector& collector) -> void {
-    if (vsjoin_) {
+    if (vsjoin_ || shared_join_) {
         apply(std::move(record), slot, collector, RuntimeContext(0, parallelism_));
         return;
     }
@@ -859,8 +860,8 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
     const uint64_t apply_enter_ns = metrics_timestamp();
     
     if (!record.record_) return;
-    if (vsjoin_) {
-        applyVSJoin(std::move(record), slot, collector, context, apply_enter_ns);
+    if (vsjoin_ || shared_join_) {
+        applyRecordWindowJoin(std::move(record), slot, collector, context, apply_enter_ns);
         return;
     }
     
@@ -1075,6 +1076,15 @@ void JoinOperator::initializeWithStrategyConfig(const RuntimeContext& context) {
     if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
         vsjoin_ = std::make_unique<VSJoinLayeredWindow>(
             strategy_config_, context.getParallelism(), join_func_->getWindowSize());
+        return;
+    }
+
+    if (strategy_config_.use_completed_watermarks && strategy_config_.window_state_type == WindowStateType::SHARED &&
+        (strategy_config_.algorithm == JoinAlgorithm::BRUTEFORCE || strategy_config_.algorithm == JoinAlgorithm::IVF)) {
+        if (strategy_config_.similarity_mode == SimilarityMode::NORMALIZED) {
+            throw std::invalid_argument("shared join with completed watermarks uses exponential L2 similarity");
+        }
+        shared_join_ = std::make_unique<SharedJoinWindow>(strategy_config_, join_func_->getWindowSize());
         return;
     }
 

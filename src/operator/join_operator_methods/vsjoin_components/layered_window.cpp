@@ -1,6 +1,6 @@
 #include "operator/join_operator_methods/vsjoin_components/layered_window.h"
 
-#include "compute_engine/compute_engine.h"
+#include "operator/join_operator_methods/join_record_blocks.h"
 #include "utils/logger.h"
 #include "utils/metrics/native_join_breakdown.h"
 
@@ -17,38 +17,11 @@
 namespace sageFlow {
 namespace {
 using Metric = NativeJoinBreakdown;
-constexpr auto kMinTime = std::numeric_limits<int64_t>::min();
-constexpr auto kMaxTime = std::numeric_limits<int64_t>::max();
-
-int64_t lowerBound(int64_t timestamp, int64_t width) {
-    return timestamp < kMinTime + width ? kMinTime : timestamp - width;
-}
-
-int64_t upperBound(int64_t timestamp, int64_t width) {
-    return timestamp > kMaxTime - width ? kMaxTime : timestamp + width;
-}
-
-struct Entry {
-    VSJoinLayeredWindow::Record record;
-    uint64_t sequence = 0;
-};
-
-constexpr size_t kBlockSize = 64;
-struct Block {
-    std::array<Entry, kBlockSize> entries;
-    size_t size = 0;
-    int64_t min_time = kMaxTime;
-    int64_t max_time = kMinTime;
-};
-
-struct BlockView {
-    std::shared_ptr<const Block> block;
-    size_t size;
-};
+using namespace join_detail;
 
 struct alignas(64) Shard {
     std::mutex mutex;
-    std::deque<std::shared_ptr<Block>> blocks;
+    BlockList blocks;
 };
 
 struct Posting {
@@ -79,7 +52,6 @@ struct Generation {
 struct VSJoinLayeredWindow::Impl {
     Impl(const JoinStrategyConfig& config, size_t owners, int64_t width)
         : shard_count(owners * 2), shards(std::make_unique<Shard[]>(shard_count)),
-          block_limit(std::max<size_t>(8, kBlockSize / std::max<size_t>(1, owners))),
           window(width), threshold(config.similarity_threshold), alpha(config.similarity_alpha),
           lists(config.vsjoin_global_index_type == VSJoinIndexType::IVF ? config.ivf_nlist : 1),
           rebuild_threshold(config.vsjoin_rebuild_threshold),
@@ -125,16 +97,11 @@ struct VSJoinLayeredWindow::Impl {
         if (record->timestamp_ < watermarks[side].load()) {
             throw std::invalid_argument("VSJoin input is older than its completed watermark");
         }
-        if (shard.blocks.empty() || shard.blocks.back()->size == block_limit) {
-            shard.blocks.push_back(std::make_shared<Block>());
-        }
-        auto& block = *shard.blocks.back();
+        auto& block = writableBlock(shard.blocks);
         // Publish the sequence while holding this shard's mutex. A reader with
         // a greater sequence must take the same mutex before taking its view.
         const auto sequence = next_sequence.fetch_add(1);
-        block.entries[block.size++] = Entry{record, sequence};
-        block.min_time = std::min(block.min_time, record->timestamp_);
-        block.max_time = std::max(block.max_time, record->timestamp_);
+        appendEntry(block, {record, sequence});
         if (interval.count() > 0 && (sequence + 1) % rebuild_threshold == 0) {
             wake.notify_one();
         }
@@ -146,15 +113,7 @@ struct VSJoinLayeredWindow::Impl {
         for (size_t id = side; id < shard_count; id += 2) {
             auto& shard = shards[id];
             std::lock_guard lock(shard.mutex);
-            for (auto it = shard.blocks.rbegin(); it != shard.blocks.rend(); ++it) {
-                const auto& block = *it;
-                if (block->entries[block->size - 1].sequence < cut) {
-                    break;
-                }
-                if (block->min_time <= hi && block->max_time >= lo) {
-                    view.push_back({block, block->size});
-                }
-            }
+            captureBlocks(shard.blocks, cut, lo, hi, view);
         }
     }
 
@@ -168,20 +127,7 @@ struct VSJoinLayeredWindow::Impl {
         const auto other = 1 - side;
         const auto generation = global.load();
         const auto cut = generation ? generation->cut : 0;
-        Matches matches;
-        uint64_t comparisons = 0;
-        ComputeEngine engine;
-        auto verify = [&](const Entry& e) {
-            const auto ts = e.record->timestamp_;
-            if (e.sequence >= sequence || ts < lo || ts > hi) {
-                return;
-            }
-            ++comparisons;
-            if (engine.Similarity(record->data_, e.record->data_, alpha) >= threshold) {
-                matches.push_back(e.record);
-            }
-        };
-
+        Probe probe{*record, sequence, lo, hi, threshold, alpha, 0, {}, {}};
         Metric::Timer query(Metric::CandidateFetch);
         if (generation) {
             Metric::Timer timer(Metric::GlobalQuery);
@@ -193,14 +139,14 @@ struct VSJoinLayeredWindow::Impl {
                 }
                 if (!list.centroid || !std::isfinite(radius)) {
                     for (const auto& posting : list.postings) {
-                        verify(posting.entry);
+                        probe.verify(posting.entry);
                     }
                     continue;
                 }
-                const double to_center = engine.EuclideanDistance(record->data_, list.centroid->data_);
+                const double to_center = probe.engine.EuclideanDistance(record->data_, list.centroid->data_);
                 if (!std::isfinite(to_center) || !std::isfinite(list.postings.back().distance)) {
                     for (const auto& posting : list.postings) {
-                        verify(posting.entry);
+                        probe.verify(posting.entry);
                     }
                     continue;
                 }
@@ -212,12 +158,12 @@ struct VSJoinLayeredWindow::Impl {
                 auto it = std::lower_bound(list.postings.begin(), list.postings.end(), begin,
                     [](const Posting& p, double d) { return p.distance < d; });
                 for (; it != list.postings.end() && it->distance <= end; ++it) {
-                    verify(it->entry);
+                    probe.verify(it->entry);
                 }
             }
         }
-        Metric::record(Metric::VSGlobalComparisons, 0, comparisons);
-        comparisons = 0;
+        Metric::record(Metric::VSGlobalComparisons, 0, probe.comparisons);
+        probe.comparisons = 0;
         {
             Metric::Timer local(Metric::LocalQuery);
             std::vector<BlockView> view;
@@ -225,17 +171,10 @@ struct VSJoinLayeredWindow::Impl {
                 Metric::Timer timer(Metric::StateSnapshot);
                 snapshot(other, cut, lo, hi, view);
             }
-            for (const auto& entry : view) {
-                for (size_t i = 0; i < entry.size; ++i) {
-                    const auto& item = entry.block->entries[i];
-                    if (item.sequence >= cut) {
-                        verify(item);
-                    }
-                }
-            }
+            probe.scan(view, cut);
         }
-        Metric::record(Metric::VSLocalComparisons, 0, comparisons);
-        return matches;
+        Metric::record(Metric::VSLocalComparisons, 0, probe.comparisons);
+        return std::move(probe.matches);
     }
 
     std::vector<List> buildLists(std::vector<Entry> records) const {
@@ -336,13 +275,7 @@ struct VSJoinLayeredWindow::Impl {
         for (size_t i = 0; i < shard_count; ++i) {
             auto& shard = shards[i];
             std::lock_guard shard_lock(shard.mutex);
-            std::erase_if(shard.blocks, [&](const auto& block) {
-                if (block->max_time >= expiry[i % 2]) {
-                    return false;
-                }
-                removed += block->size;
-                return true;
-            });
+            removed += expireBlocks(shard.blocks, expiry[i % 2]);
         }
         Metric::record(Metric::VSEvicted, 0, removed);
         expiry_version.fetch_add(1);
@@ -350,7 +283,6 @@ struct VSJoinLayeredWindow::Impl {
 
     const size_t shard_count;
     const std::unique_ptr<Shard[]> shards;
-    const size_t block_limit;
     const int64_t window;
     const double threshold, alpha;
     const int lists;

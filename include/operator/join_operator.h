@@ -27,6 +27,7 @@ namespace sageFlow {
   // Forward declaration for PerformanceMonitor
   class PerformanceMonitor;
   class VSJoinLayeredWindow;
+  class SharedJoinWindow;
 
   class JoinOperator final : public Operator {
    public:
@@ -82,6 +83,7 @@ namespace sageFlow {
         right_slot_id_ = right_slot_id;
     }
 
+    void advanceJoinWatermarks(int64_t left, int64_t right);
     void advanceVSJoinWatermarks(int64_t left, int64_t right);
     bool rebuildVSJoinGlobal();
 
@@ -298,9 +300,10 @@ namespace sageFlow {
     static constexpr size_t kBatchDeleteDivisor = 10;         ///< 批量删除除数因子
     size_t batch_delete_threshold_ = kMinBatchDeleteThreshold; ///< 实际使用的批量删除阈值
 
-    void applyVSJoin(Response&& record, int slot, Collector& collector,
+    void applyRecordWindowJoin(Response&& record, int slot, Collector& collector,
                      const RuntimeContext& context, uint64_t apply_enter_ns);
     std::unique_ptr<VSJoinLayeredWindow> vsjoin_;
+    std::unique_ptr<SharedJoinWindow> shared_join_;
 
     // GPERFTOOLS profiling support
     std::unique_ptr<PerformanceMonitor> profiler_;

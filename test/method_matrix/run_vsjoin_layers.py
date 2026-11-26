@@ -57,6 +57,9 @@ def main():
     parser.add_argument("--datasets", nargs="+", default=["real96", "real600", "real3000"])
     parser.add_argument("--workers", nargs="+", type=int, default=[1, 2, 4, 8, 16])
     parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--fair-shared", action="store_true")
+    parser.add_argument("--metric-level", type=int, choices=(0, 1, 2), default=1)
+    parser.add_argument("--methods", nargs="+")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, SAGEFLOW_LOG_LEVEL="error", SAGEFLOW_EVICTION_MULTIPLIER="1.5")
@@ -64,6 +67,12 @@ def main():
     manifests = {}
     cases = []
     modes = ["shared_bf", "shared_ivf", "cluster_bf", "local_only", "prebuilt", "online"]
+    if args.fair_shared:
+        modes.insert(modes.index("shared_ivf") + 1, "shared_ivf_4")
+    if args.methods:
+        if not set(args.methods) <= set(modes):
+            parser.error("unknown method selection")
+        modes = args.methods
     for dataset in args.datasets:
         path = args.fixtures / (dataset + ".bin")
         count, dim = struct.unpack("<II", path.read_bytes()[:8])
@@ -80,6 +89,10 @@ def main():
         "datasets": manifest, "threshold": threshold, "affinity": sorted(os.sched_getaffinity(0)),
         "exe_sha256": hashlib.sha256(args.exe.read_bytes()).hexdigest(),
         "library_sha256": hashlib.sha256(Path("build/lib/libsageflow.so").read_bytes()).hexdigest(),
+        "shared_completed_watermarks": args.fair_shared,
+        "metric_level": args.metric_level,
+        "shared_ivf_parameters": {"nlist": 16, "full_nprobes": 16, "limited_nprobes": 4}
+        if args.fair_shared else None,
         "watermark_period_rows": 64, "online_rebuild_updates": 128,
         "online_rebuild_interval_ms": 1000, "scope": "Native JoinOperator, FIFO replay, synchronous pair collector",
     }, indent=2) + "\n")
@@ -90,14 +103,18 @@ def main():
             oracle = fixture["oracle"]
             name = f"{dataset}-{mode}-p{p}-r{repeat}"
             output = args.output / f"{name}.json"
-            actual_method = mode if mode in modes[:3] else "vsjoin"
+            is_vsjoin = mode in ("local_only", "prebuilt", "online")
+            actual_method = "vsjoin" if is_vsjoin else "shared_ivf" if mode == "shared_ivf_4" else mode
             e = dict(env, BRISKFLOW_REPLAY_WARM_ROWS=str(fixture["warm_rows"]),
                      BRISKFLOW_REPLAY_WATERMARK_PERIOD="64",
                      BRISKFLOW_REPLAY_PREBUILD=str(int(mode in ("prebuilt", "online"))),
                      BRISKFLOW_REPLAY_REBUILD_MS="1000" if mode == "online" else "0",
-                     BRISKFLOW_REPLAY_REBUILD_COUNT="128")
+                     BRISKFLOW_REPLAY_REBUILD_COUNT="128",
+                     BRISKFLOW_REPLAY_ORDERED_WARMUP=str(int(args.fair_shared)),
+                     BRISKFLOW_REPLAY_SHARED_REFERENCE=str(int(args.fair_shared)),
+                     BRISKFLOW_REPLAY_IVF_NPROBES="16" if args.fair_shared and mode=="shared_ivf" else "4")
             cmd = [args.exe, fixture["path"], output, actual_method, str(p),
-                   str(threshold), str(fixture["window"]), "2", "0", "1", "0"]
+                   str(threshold), str(fixture["window"]), "2", "0", str(args.metric_level), "0"]
             with output.with_suffix(".log").open("w") as log:
                 subprocess.run(cmd, env=e, stdout=log, stderr=log, check=True, timeout=90)
             raw = json.loads(output.read_text())
@@ -108,8 +125,20 @@ def main():
                        throughput=raw["timed_inputs"] * 1000 / wall, p99_ms=raw["input_p99_ns"] / 1e6, tp=tp, fp=fp, fn=fn,
                        recall=tp / len(oracle), precision=tp / len(items) if items else 0,
                        duplicates=raw["raw_pairs"] - len(items), **raw)
-            assert row["completed_tasks"] == row["enqueued_tasks"] == row["breakdown"]["apply"]["calls"], name
-            if actual_method == "vsjoin":
+            assert row["completed_tasks"] == row["enqueued_tasks"], name
+            if args.metric_level:
+                assert row["completed_tasks"] == row["breakdown"]["apply"]["calls"], name
+            if is_vsjoin or (args.fair_shared and mode in ("shared_bf", "shared_ivf", "shared_ivf_4")):
+                assert row["completed_tasks"] == row["input_records"], name
+                assert fp == row["duplicates"] == 0, row
+                assert mode == "shared_ivf_4" or fn == 0, row
+            if args.metric_level and args.fair_shared and mode.startswith("shared_ivf"):
+                assert row["warm_ivf_train_calls"] == 2, name
+                assert row["breakdown"]["ivf_rebuild"]["calls"] == 2, name
+            if args.metric_level and args.fair_shared and mode == "shared_bf":
+                assert row["breakdown"]["shared_comparisons"]["calls"] > 0, name
+                assert row["breakdown"]["storage_insert"]["calls"] == 0, name
+            if args.metric_level and is_vsjoin:
                 assert row["completed_tasks"] == row["input_records"], name
                 assert fp == fn == row["duplicates"] == 0, row
                 assert row["breakdown"]["window_insert"]["calls"] == row["input_records"], name

@@ -43,6 +43,10 @@ int main(int argc,char** argv){
  const int warm_rows=setting("BRISKFLOW_REPLAY_WARM_ROWS",0);
  const int watermark_period=setting("BRISKFLOW_REPLAY_WATERMARK_PERIOD",0);
  const int seed_global=setting("BRISKFLOW_REPLAY_PREBUILD",0);
+ const bool ordered_warmup=setting("BRISKFLOW_REPLAY_ORDERED_WARMUP",0);
+ c.use_completed_watermarks=setting("BRISKFLOW_REPLAY_SHARED_REFERENCE",0) &&
+   (method=="shared_bf"||method=="shared_ivf");
+ c.ivf_nprobes=setting("BRISKFLOW_REPLAY_IVF_NPROBES",c.ivf_nprobes);
  c.vsjoin_rebuild_interval_ms=setting("BRISKFLOW_REPLAY_REBUILD_MS",1000);
  c.vsjoin_rebuild_threshold=setting("BRISKFLOW_REPLAY_REBUILD_COUNT",1000);
  if(warm_rows<0||warm_rows>=static_cast<int>(n)||watermark_period<0)
@@ -85,20 +89,21 @@ int main(int argc,char** argv){
  });
  uint64_t worker_start_ns=B::now()-started;
  uint64_t enqueued=0,upstream_broadcasts=0,upstream_multicasts=0;
- uint64_t timed_start=started,prebuild_ns=0;
+ uint64_t timed_start=started,prebuild_ns=0,warm_ivf_trains=0;
  const auto drain=[&]{
   while(completed.load()!=enqueued&&!failed.load())std::this_thread::yield();
  };
  for(uint32_t row=0;row<n&&!failed.load();++row){
   if(watermark_period&&row&&row%watermark_period==0){
    drain();
-   if(method=="vsjoin")op->advanceVSJoinWatermarks(row*10,row*10);
+   if(method=="vsjoin"||c.use_completed_watermarks)op->advanceJoinWatermarks(row*10,row*10);
   }
   if(warm_rows&&row==static_cast<uint32_t>(warm_rows)){
    drain();
    if(seed_global&&method=="vsjoin"){
     auto t=B::now();op->rebuildVSJoinGlobal();prebuild_ns=B::now()-t;
    }
+   warm_ivf_trains=B::slots[B::IvfRebuild].calls.load();
    timed_start=B::now();
   }
   if(pause_ms&&row==n/2){drain();std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));}
@@ -113,6 +118,7 @@ int main(int argc,char** argv){
    }
    for(auto target:targets){B::Timer enqueue(B::Enqueue);target%=p;Task task{response,side,level?B::now():0,input_id};{std::lock_guard lk(queues[target]->mu);queues[target]->tasks.push_back(std::move(task));}++enqueued;queues[target]->cv.notify_one();}
   }
+  if(ordered_warmup&&row<static_cast<uint32_t>(warm_rows))drain();
  }
  for(auto& q:queues){{std::lock_guard lk(q->mu);q->finished=true;}q->cv.notify_one();}
  for(auto& t:workers)t.join();B::flush();uint64_t execution_ns=B::now()-timed_start;
@@ -126,7 +132,7 @@ int main(int argc,char** argv){
  const size_t p99=(latencies.size()*99+99)/100-1;
  std::nth_element(latencies.begin(),latencies.begin()+p99,latencies.end());
  std::ofstream binary(std::string(argv[2])+".pairs",std::ios::binary);for(auto [l,r]:pairs){binary.write((char*)&l,8);binary.write((char*)&r,8);}
- std::ofstream out(argv[2]);out<<"{\"router_setup_ns\":"<<router_setup_ns<<",\"router_train_ns\":"<<router_train_ns<<",\"worker_start_ns\":"<<worker_start_ns<<",\"execution_ns\":"<<execution_ns<<",\"input_p99_ns\":"<<latencies[p99]<<",\"prebuild_ns\":"<<prebuild_ns<<",\"timed_inputs\":"<<2*(n-warm_rows)<<",\"init_ns\":"<<init_ns<<",\"close_ns\":"<<close_ns<<",\"input_records\":"<<2*n<<",\"enqueued_tasks\":"<<enqueued<<",\"completed_tasks\":"<<completed<<",\"raw_pairs\":"<<raw<<",\"unique_pairs\":"<<pairs.size()<<",\"broadcast_inputs\":"<<upstream_broadcasts<<",\"multicast_inputs\":"<<upstream_multicasts<<",\"worker_completed\":[";
+ std::ofstream out(argv[2]);out<<"{\"router_setup_ns\":"<<router_setup_ns<<",\"router_train_ns\":"<<router_train_ns<<",\"worker_start_ns\":"<<worker_start_ns<<",\"execution_ns\":"<<execution_ns<<",\"input_p99_ns\":"<<latencies[p99]<<",\"prebuild_ns\":"<<prebuild_ns<<",\"warm_ivf_train_calls\":"<<warm_ivf_trains<<",\"timed_inputs\":"<<2*(n-warm_rows)<<",\"init_ns\":"<<init_ns<<",\"close_ns\":"<<close_ns<<",\"input_records\":"<<2*n<<",\"enqueued_tasks\":"<<enqueued<<",\"completed_tasks\":"<<completed<<",\"raw_pairs\":"<<raw<<",\"unique_pairs\":"<<pairs.size()<<",\"broadcast_inputs\":"<<upstream_broadcasts<<",\"multicast_inputs\":"<<upstream_multicasts<<",\"worker_completed\":[";
  for(int i=0;i<p;++i){if(i)out<<',';out<<worker_completed[i];}out<<"],\"breakdown\":{";
  for(int i=0;i<B::Count;++i){if(i)out<<',';out<<'"'<<B::names[i]<<"\":{\"calls\":"<<B::slots[i].calls.load()<<",\"total_ns\":"<<B::slots[i].ns.load()<<'}';}
  out<<"},\"legacy\":{";
