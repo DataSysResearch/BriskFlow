@@ -44,7 +44,7 @@ void JoinOperator::applyRecordWindowJoin(Response&& input, int slot, Collector& 
     {
         MetricsTimer query(metrics.candidate_fetch_ns);
         const size_t side = left ? 0 : 1;
-        matches = vsjoin_ ? vsjoin_->insertAndProbe(record, side, context.getSubtaskIndex())
+        matches = vsjoin_ ? vsjoin_->insertAndProbe(record, side, context.getSubtaskIndex() % vsjoin_->localOwners())
                           : shared_join_->insertAndProbe(record, side);
     }
     metrics_increment(metrics.window_insert_count);

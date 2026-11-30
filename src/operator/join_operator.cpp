@@ -1074,8 +1074,10 @@ void JoinOperator::initializeWithStrategyConfig(const RuntimeContext& context) {
     // 1. 验证配置
     JoinConfigValidator::throwIfInvalid(strategy_config_);
     if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-        vsjoin_ = std::make_unique<VSJoinLayeredWindow>(
-            strategy_config_, context.getParallelism(), join_func_->getWindowSize());
+        const size_t workers = context.getParallelism();
+        const size_t owners = strategy_config_.vsjoin_local_shards == 0
+            ? workers : std::min(workers, strategy_config_.vsjoin_local_shards);
+        vsjoin_ = std::make_unique<VSJoinLayeredWindow>(strategy_config_, owners, join_func_->getWindowSize());
         return;
     }
 

@@ -70,6 +70,8 @@ enum class ClusteredIndexType {
  * 控制 VSJoin 的 Local/Global 索引类型。
  * 注意：与 index/index.h 中的 IndexType 类似，但为了避免循环依赖独立定义。
  */
+enum class VSJoinGlobalLayout { REBUILD, SEALED, QUANTIZED };
+
 enum class VSJoinIndexType {
     BRUTEFORCE,  ///< 暴力扫描（Local Index 推荐，轻量级）
     IVF,         ///< IVF 索引（Global Index 推荐，快速查询）
@@ -171,6 +173,8 @@ struct JoinStrategyConfig {
      * Global Index 用于跨分区的候选召回，推荐使用 IVF（快速查询）。
      */
     VSJoinIndexType vsjoin_global_index_type = VSJoinIndexType::IVF;
+    VSJoinGlobalLayout vsjoin_global_layout = VSJoinGlobalLayout::REBUILD;
+    size_t vsjoin_local_shards = 0;  // Zero uses one shard per worker.
 
     // LSH 分区器参数
     int vsjoin_num_hash_functions = 8;         ///< LSH 哈希函数数量

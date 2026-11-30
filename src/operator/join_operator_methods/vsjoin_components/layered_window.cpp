@@ -1,6 +1,7 @@
 #include "operator/join_operator_methods/vsjoin_components/layered_window.h"
 
 #include "operator/join_operator_methods/join_record_blocks.h"
+#include "operator/join_operator_methods/vsjoin_components/quantized_range.h"
 #include "utils/logger.h"
 #include "utils/metrics/native_join_breakdown.h"
 
@@ -42,9 +43,31 @@ struct List {
     }
 };
 
+struct FrozenRange {
+    FrozenRange(std::vector<Entry> records, bool pack) : entries(std::move(records)) {
+        times.reserve(entries.size());
+        for (const auto& entry : entries) {
+            const auto ts = entry.record->timestamp_;
+            times.push_back(ts);
+            min_time = std::min(min_time, ts);
+            max_time = std::max(max_time, ts);
+        }
+        if (pack) {
+            quantized.pack(entries);
+        }
+    }
+
+    std::vector<Entry> entries;
+    std::vector<int64_t> times;
+    QuantizedRange quantized;
+    int64_t min_time = kMaxTime;
+    int64_t max_time = kMinTime;
+};
+
 struct Generation {
     uint64_t cut = 0;  // Exclusive: all admitted sequence numbers below cut were considered.
     std::array<std::vector<List>, 2> sides;
+    std::array<std::vector<std::shared_ptr<const FrozenRange>>, 2> ranges;
 };
 
 }  // namespace
@@ -54,12 +77,17 @@ struct VSJoinLayeredWindow::Impl {
         : shard_count(owners * 2), shards(std::make_unique<Shard[]>(shard_count)),
           window(width), threshold(config.similarity_threshold), alpha(config.similarity_alpha),
           lists(config.vsjoin_global_index_type == VSJoinIndexType::IVF ? config.ivf_nlist : 1),
+          layout(config.vsjoin_global_layout),
           rebuild_threshold(config.vsjoin_rebuild_threshold),
           interval(config.vsjoin_rebuild_interval_ms) {
         if (!owners || width < 0 ||
             config.vsjoin_local_index_type != VSJoinIndexType::BRUTEFORCE ||
             config.vsjoin_global_index_type == VSJoinIndexType::HNSW || lists < 1 || !rebuild_threshold) {
             throw std::invalid_argument("VSJoin supports Local BF and Global BF or IVF");
+        }
+        if (layout != VSJoinGlobalLayout::REBUILD &&
+            config.vsjoin_global_index_type != VSJoinIndexType::BRUTEFORCE) {
+            throw std::invalid_argument("sealed Global layouts require the flat BF index type");
         }
         for (auto& watermark : watermarks) {
             watermark.store(kMinTime, std::memory_order_relaxed);
@@ -117,6 +145,42 @@ struct VSJoinLayeredWindow::Impl {
         }
     }
 
+    void scanFrozen(Probe& probe, const std::vector<std::shared_ptr<const FrozenRange>>& ranges) const {
+        QuantizedQuery query{probe.record.data_, probe.reject_above, {}, std::numeric_limits<int>::min(), false, 0};
+        uint64_t screened = 0, rejected = 0;
+        for (const auto& range : ranges) {
+            if (range->min_time > probe.hi || range->max_time < probe.lo) {
+                continue;
+            }
+            const bool packed = query.prepare(range->quantized);
+            if (!packed) {
+                for (const auto& item : range->entries) {
+                    probe.verify(item);
+                }
+                continue;
+            }
+            const size_t dim = range->quantized.dimensions;
+            const auto* row = range->quantized.codes.data();
+            for (size_t i = 0; i < range->entries.size(); ++i, row += dim) {
+                const auto& item = range->entries[i];
+                const auto ts = range->times[i];
+                if (item.sequence >= probe.sequence || ts < probe.lo || ts > probe.hi) {
+                    continue;
+                }
+                ++screened;
+                if (quantizedSquaredLowerBound(query.codes.data(), row, dim) > query.scaled_limit) {
+                    ++rejected;
+                } else {
+                    probe.verify(item);
+                }
+            }
+        }
+        if (screened) {
+            Metric::record(Metric::VSGlobalBoundChecks, 0, screened);
+            Metric::record(Metric::VSGlobalBoundRejects, 0, rejected);
+        }
+    }
+
     Matches insertAndProbe(Record record, size_t side, size_t owner) {
         if (side > 1 || owner >= shard_count / 2) {
             throw std::out_of_range("invalid VSJoin side or owner");
@@ -131,6 +195,7 @@ struct VSJoinLayeredWindow::Impl {
         Metric::Timer query(Metric::CandidateFetch);
         if (generation) {
             Metric::Timer timer(Metric::GlobalQuery);
+            scanFrozen(probe, generation->ranges[other]);
             const double radius = threshold > 0 && alpha > 0
                 ? -std::log(threshold) / alpha : std::numeric_limits<double>::infinity();
             for (const auto& list : generation->sides[other]) {
@@ -227,17 +292,21 @@ struct VSJoinLayeredWindow::Impl {
         if (next->cut == published_cut.load() && expiry == built_expiry) {
             return false;
         }
+        const auto previous = layout == VSJoinGlobalLayout::REBUILD ? nullptr : global.load();
+        const auto first = previous ? previous->cut : 0;
+        const std::array<int64_t, 2> lower{
+            lowerBound(watermarks[1].load(), window), lowerBound(watermarks[0].load(), window)};
         std::array<std::vector<Entry>, 2> records;
         {
             Metric::Timer timer(Metric::RebuildSnapshot);
             for (size_t side = 0; side < 2; ++side) {
-                const auto lo = lowerBound(watermarks[1 - side].load(), window);
+                const auto lo = lower[side];
                 std::vector<BlockView> view;
-                snapshot(side, 0, lo, kMaxTime, view);
+                snapshot(side, first, lo, kMaxTime, view);
                 for (const auto& entry : view) {
                     for (size_t i = 0; i < entry.size; ++i) {
                         const auto& item = entry.block->entries[i];
-                        if (item.sequence < next->cut && item.record->timestamp_ >= lo) {
+                        if (item.sequence >= first && item.sequence < next->cut && item.record->timestamp_ >= lo) {
                             records[side].push_back(item);
                         }
                     }
@@ -247,7 +316,24 @@ struct VSJoinLayeredWindow::Impl {
         {
             Metric::Timer timer(Metric::RebuildBuild);
             for (size_t side = 0; side < 2; ++side) {
-                next->sides[side] = buildLists(std::move(records[side]));
+                Metric::record(Metric::VSGlobalBuildRecords, 0, records[side].size());
+                if (layout == VSJoinGlobalLayout::REBUILD) {
+                    next->sides[side] = buildLists(std::move(records[side]));
+                    continue;
+                }
+                auto& ranges = next->ranges[side];
+                if (previous) {
+                    for (const auto& range : previous->ranges[side]) {
+                        if (range->max_time >= lower[side]) {
+                            ranges.push_back(range);
+                        }
+                    }
+                }
+                if (!records[side].empty()) {
+                    ranges.push_back(std::make_shared<FrozenRange>(std::move(records[side]),
+                        layout == VSJoinGlobalLayout::QUANTIZED));
+                    Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                }
             }
         }
         {
@@ -286,6 +372,7 @@ struct VSJoinLayeredWindow::Impl {
     const int64_t window;
     const double threshold, alpha;
     const int lists;
+    const VSJoinGlobalLayout layout;
     const size_t rebuild_threshold;
     const std::chrono::milliseconds interval;
     std::atomic<uint64_t> next_sequence{0}, published_cut{0}, expiry_version{0};
@@ -302,6 +389,10 @@ VSJoinLayeredWindow::VSJoinLayeredWindow(const JoinStrategyConfig& config, size_
     : impl_(std::make_unique<Impl>(config, owners, window_ms)) {}
 
 VSJoinLayeredWindow::~VSJoinLayeredWindow() = default;
+
+size_t VSJoinLayeredWindow::localOwners() const {
+    return impl_->shard_count / 2;
+}
 
 VSJoinLayeredWindow::Matches VSJoinLayeredWindow::insertAndProbe(Record record, size_t side, size_t owner) {
     return impl_->insertAndProbe(std::move(record), side, owner);

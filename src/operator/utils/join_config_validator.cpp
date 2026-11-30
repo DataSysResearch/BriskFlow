@@ -750,13 +750,12 @@ void JoinConfigValidator::checkVSJoinConfig(
             "Recommended value: 0.1 for boundary vector detection.");
     }
 
-    // 验证 Global Index 类型: 必须是 IVF 或 HNSW
-    if (config.vsjoin_global_index_type != VSJoinIndexType::IVF &&
-        config.vsjoin_global_index_type != VSJoinIndexType::HNSW) {
-        result.addError(
-            "vsjoin_global_index_type must be IVF or HNSW, got: " +
-            sageFlow::toString(config.vsjoin_global_index_type) + ". "
-            "BruteForce is not suitable for Global Index due to performance.");
+    if (config.vsjoin_global_index_type == VSJoinIndexType::HNSW) {
+        result.addError("VSJoin Global HNSW does not implement threshold range queries");
+    }
+    if (config.vsjoin_global_layout != VSJoinGlobalLayout::REBUILD &&
+        config.vsjoin_global_index_type != VSJoinIndexType::BRUTEFORCE) {
+        result.addError("vsjoin_global_layout sealed or quantized requires vsjoin_global_index_type bruteforce");
     }
 
     // Local Index 类型警告：推荐 BruteForce

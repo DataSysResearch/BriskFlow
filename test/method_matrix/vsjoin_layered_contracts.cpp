@@ -24,10 +24,11 @@ VSJoinLayeredWindow::Record makeRecord(uint64_t uid, int64_t time, float scalar)
                                     reinterpret_cast<char*>(&scalar));
 }
 
-void checkBoundaries(VSJoinIndexType index) {
+void checkBoundaries(VSJoinIndexType index, VSJoinGlobalLayout layout = VSJoinGlobalLayout::REBUILD) {
     JoinStrategyConfig config;
     config.ivf_nlist = 4;
     config.vsjoin_global_index_type = index;
+    config.vsjoin_global_layout = layout;
     config.vsjoin_rebuild_interval_ms = 0;
     config.similarity_alpha = 0.1;
     config.similarity_threshold = std::exp(-0.1);
@@ -52,15 +53,19 @@ void checkBoundaries(VSJoinIndexType index) {
     }
 }
 
-void checkConcurrentPublication() {
+void checkConcurrentPublication(VSJoinGlobalLayout layout, size_t shards) {
     JoinStrategyConfig config;
     config.ivf_nlist = 4;
     config.vsjoin_rebuild_interval_ms = 0;
     config.similarity_threshold = 0.99;
+    config.vsjoin_global_layout = layout;
+    if (layout != VSJoinGlobalLayout::REBUILD) {
+        config.vsjoin_global_index_type = VSJoinIndexType::BRUTEFORCE;
+    }
     constexpr size_t owners = 8;
     constexpr size_t records_per_owner = 80;
     constexpr int64_t width = 3;
-    VSJoinLayeredWindow window(config, owners, width);
+    VSJoinLayeredWindow window(config, shards, width);
     std::vector<std::pair<uint64_t, uint64_t>> actual;
     std::vector<std::pair<uint64_t, uint64_t>> expected;
     std::mutex output;
@@ -85,7 +90,7 @@ void checkConcurrentPublication() {
             for (size_t i = 0; i < records_per_owner; ++i) {
                 const auto id = uid(owner, i);
                 const auto timestamp = (i * 23) % records_per_owner;
-                for (const auto& match : window.insertAndProbe(makeRecord(id, timestamp, i % 3), side, owner)) {
+                for (const auto& match : window.insertAndProbe(makeRecord(id, timestamp, i % 3), side, owner % shards)) {
                     local.push_back(side == 0 ? std::pair(id, match->uid_) : std::pair(match->uid_, id));
                 }
             }
@@ -122,6 +127,11 @@ void checkConcurrentPublication() {
 int main() {
     checkBoundaries(VSJoinIndexType::BRUTEFORCE);
     checkBoundaries(VSJoinIndexType::IVF);
-    checkConcurrentPublication();
+    checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::SEALED);
+    checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::QUANTIZED);
+    checkConcurrentPublication(VSJoinGlobalLayout::REBUILD, 8);
+    checkConcurrentPublication(VSJoinGlobalLayout::SEALED, 8);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 8);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1);
     std::cout << "VSJoin layered contracts passed\n";
 }

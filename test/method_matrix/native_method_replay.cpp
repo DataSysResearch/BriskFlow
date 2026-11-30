@@ -49,6 +49,13 @@ int main(int argc,char** argv){
  c.ivf_nprobes=setting("BRISKFLOW_REPLAY_IVF_NPROBES",c.ivf_nprobes);
  c.vsjoin_rebuild_interval_ms=setting("BRISKFLOW_REPLAY_REBUILD_MS",1000);
  c.vsjoin_rebuild_threshold=setting("BRISKFLOW_REPLAY_REBUILD_COUNT",1000);
+ c.vsjoin_local_shards=setting("BRISKFLOW_REPLAY_LOCAL_SHARDS",0);
+ if(const char* layout=std::getenv("BRISKFLOW_REPLAY_GLOBAL_LAYOUT")){
+  std::string name=layout;
+  if(name=="sealed")c.vsjoin_global_layout=VSJoinGlobalLayout::SEALED;
+  else if(name=="quantized")c.vsjoin_global_layout=VSJoinGlobalLayout::QUANTIZED;
+  else if(name!="rebuild")throw std::invalid_argument("unknown replay Global layout");
+ }
  if(warm_rows<0||warm_rows>=static_cast<int>(n)||watermark_period<0)
   throw std::invalid_argument("invalid replay warmup or watermark period");
  if(argc>11)c.vsjoin_global_index_type=std::string(argv[11])=="bf"?VSJoinIndexType::BRUTEFORCE:std::string(argv[11])=="hnsw"?VSJoinIndexType::HNSW:VSJoinIndexType::IVF;

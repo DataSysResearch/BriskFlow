@@ -47,8 +47,8 @@ private:
 
 int main(int argc, char** argv) {
     const std::string method = argc > 1 ? argv[1] : "vsjoin";
-    if (method != "vsjoin" && method != "shared_bf" && method != "shared_ivf") {
-        throw std::invalid_argument("expected vsjoin, shared_bf or shared_ivf");
+    if (method != "vsjoin" && method != "shared_bf" && method != "shared_ivf" && method != "vsjoin_quantized") {
+        throw std::invalid_argument("expected vsjoin, vsjoin_quantized, shared_bf or shared_ivf");
     }
     auto& metrics = JoinMetrics::instance();
     metrics.reset();
@@ -79,7 +79,8 @@ int main(int argc, char** argv) {
     auto joined = left->join(right, std::move(join), "vsjoin", .99, 8);
     if (method != "vsjoin") {
         JoinStrategyConfig config;
-        config.algorithm = method == "shared_bf" ? JoinAlgorithm::BRUTEFORCE : JoinAlgorithm::IVF;
+        config.algorithm = method == "vsjoin_quantized" ? JoinAlgorithm::VSJOIN
+            : method == "shared_bf" ? JoinAlgorithm::BRUTEFORCE : JoinAlgorithm::IVF;
         config.similarity_threshold = .99;
         config.similarity_alpha = .1;
         config.dimension = kDimensions;
@@ -88,6 +89,11 @@ int main(int argc, char** argv) {
         config.ivf_nlist = 4;
         config.ivf_nprobes = 4;
         config.use_completed_watermarks = true;
+        if (method == "vsjoin_quantized") {
+            config.vsjoin_global_layout = VSJoinGlobalLayout::QUANTIZED;
+            config.vsjoin_global_index_type = VSJoinIndexType::BRUTEFORCE;
+            config.vsjoin_rebuild_threshold = 100;
+        }
         config.inferDefaults();
         joined->setJoinStrategyConfig(config);
     }

@@ -88,7 +88,7 @@ inline size_t expireBlocks(BlockList& blocks, int64_t lo) {
 }
 
 inline double squaredRejectionLimit(double threshold, double alpha, int dimensions) {
-    if (!(threshold > 0 && threshold <= 1 && alpha > 0 && std::isfinite(alpha))) {
+    if (!(threshold >= std::numeric_limits<double>::min() && threshold <= 1 && alpha > 0 && std::isfinite(alpha))) {
         return std::numeric_limits<double>::infinity();
     }
     const double radius = -std::log(threshold) / alpha;

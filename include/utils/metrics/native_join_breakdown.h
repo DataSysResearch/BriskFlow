@@ -13,7 +13,7 @@ struct NativeJoinBreakdown {
  IvfQueryAcquire,IvfQueryHold,IvfListAcquire,IvfListHold,IvfCvWait,StorageLookup,
  StorageInsert,StorageErase,RebuildSnapshot,RebuildBuild,RebuildPublish,InternalRoute,
  Route,Enqueue,QueueResidence,Sink,VSLocalComparisons,VSGlobalComparisons,VSEvicted,
- SharedComparisons,SharedReadAcquire,SharedWriteAcquire,SharedEvicted,SharedIVFProbedLists,Count };
+ SharedComparisons,SharedReadAcquire,SharedWriteAcquire,SharedEvicted,SharedIVFProbedLists,VSGlobalBuildRecords,VSGlobalFrozenRanges,VSGlobalBoundChecks,VSGlobalBoundRejects,Count };
  static constexpr std::array<const char*,Count> names={"apply","window_insert","window_expire",
  "index_insert","index_erase","state_snapshot","candidate_fetch","local_query","global_query",
  "uid_resolve","distance_all","window_filter_and_copy","join_function","emit",
@@ -24,7 +24,8 @@ struct NativeJoinBreakdown {
  "upstream_route","enqueue","queue_residence","sink_collect",
  "vs_local_comparisons","vs_global_comparisons","vs_evicted_records",
  "shared_comparisons","shared_read_acquire","shared_write_acquire","shared_evicted_records",
- "shared_ivf_probed_lists"};
+ "shared_ivf_probed_lists","vs_global_build_records","vs_global_frozen_ranges",
+ "vs_global_bound_checks","vs_global_bound_rejects"};
  struct Slot {std::atomic<uint64_t> ns{0},calls{0};};
  static std::array<Slot,Count> slots;
  inline static int level=0;

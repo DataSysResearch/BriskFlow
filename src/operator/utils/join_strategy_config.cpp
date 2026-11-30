@@ -517,6 +517,21 @@ static void loadFromTomlNode(JoinStrategyConfig& config, const toml::table& node
     if (auto lit = node["vsjoin_local_index_type"].value<std::string>()) {
         config.vsjoin_local_index_type = parseVSJoinIndexType(*lit);
     }
+    if (auto layout = node["vsjoin_global_layout"].value<std::string>()) {
+        if (*layout == "sealed") {
+            config.vsjoin_global_layout = VSJoinGlobalLayout::SEALED;
+        } else if (*layout == "quantized") {
+            config.vsjoin_global_layout = VSJoinGlobalLayout::QUANTIZED;
+        } else if (*layout != "rebuild") {
+            throw std::invalid_argument("vsjoin_global_layout must be rebuild, sealed or quantized");
+        }
+    }
+    if (auto count = node["vsjoin_local_shards"].value<int64_t>()) {
+        if (*count < 0) {
+            throw std::invalid_argument("vsjoin_local_shards must be non-negative");
+        }
+        config.vsjoin_local_shards = static_cast<size_t>(*count);
+    }
     if (auto git = node["vsjoin_global_index_type"].value<std::string>()) {
         config.vsjoin_global_index_type = parseVSJoinIndexType(*git);
     }

@@ -13,6 +13,8 @@ public:
     VSJoinLayeredWindow(const JoinStrategyConfig& config, size_t owners, int64_t window_ms);
     ~VSJoinLayeredWindow();
 
+    size_t localOwners() const;
+
     Matches insertAndProbe(Record record, size_t side, size_t owner);
 
     // The caller must have completed all inputs on each side older than its
