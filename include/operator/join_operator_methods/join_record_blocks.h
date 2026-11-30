@@ -2,10 +2,12 @@
 
 #include "common/data_types.h"
 #include "compute_engine/compute_engine.h"
+#include "utils/metrics/native_join_breakdown.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <deque>
 #include <limits>
 
@@ -85,6 +87,16 @@ inline size_t expireBlocks(BlockList& blocks, int64_t lo) {
     return removed;
 }
 
+inline double squaredRejectionLimit(double threshold, double alpha, int dimensions) {
+    if (!(threshold > 0 && threshold <= 1 && alpha > 0 && std::isfinite(alpha))) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const double radius = -std::log(threshold) / alpha;
+    const double squared = radius * radius;
+    const double rounding = 16.0 * std::max(4, dimensions) * std::numeric_limits<double>::epsilon();
+    return squared + rounding * std::max(1.0, squared);
+}
+
 struct Probe {
     const VectorRecord& record;
     uint64_t sequence;
@@ -99,7 +111,7 @@ struct Probe {
             return;
         }
         ++comparisons;
-        if (engine.Similarity(record.data_, entry.record->data_, alpha) >= threshold) {
+        if (withinThreshold(entry.record->data_)) {
             matches.push_back(entry.record);
         }
     }
@@ -115,6 +127,33 @@ struct Probe {
         }
     }
 
+    bool withinThreshold(const VectorData& candidate) {
+        const auto& query = record.data_;
+        if (query.type_ != DataType::Float32 || candidate.type_ != DataType::Float32 ||
+            query.dim_ != candidate.dim_ || query.dim_ <= 0 || !std::isfinite(reject_above)) {
+            return engine.Similarity(query, candidate, alpha) >= threshold;
+        }
+
+        NativeJoinBreakdown::Timer distance(NativeJoinBreakdown::Distance);
+        const auto* a = reinterpret_cast<const float*>(query.data_.get());
+        const auto* b = reinterpret_cast<const float*>(candidate.data_.get());
+        constexpr int batch = 16;
+        int offset = 0;
+        double squared = 0;
+        while (offset < query.dim_) {
+            const int end = offset + std::min(batch, query.dim_ - offset);
+            for (; offset < end; ++offset) {
+                const double difference = static_cast<double>(a[offset]) - static_cast<double>(b[offset]);
+                squared += difference * difference;
+            }
+            if (squared > reject_above) {
+                return false;
+            }
+        }
+        return std::exp(-alpha * std::sqrt(squared)) >= threshold;
+    }
+
     ComputeEngine engine;
+    const double reject_above = squaredRejectionLimit(threshold, alpha, record.data_.dim_);
 };
 }  // namespace sageFlow::join_detail
