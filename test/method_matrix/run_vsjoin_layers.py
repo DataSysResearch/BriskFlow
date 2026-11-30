@@ -77,7 +77,7 @@ def main():
     if args.fair_shared:
         modes.insert(modes.index("shared_ivf") + 1, "shared_ivf_4")
     if args.sealed:
-        modes += ["sealed_flat", "sealed_quantized", "sealed_shared_tail", "shared_ivf_12"]
+        modes += ["sealed_flat", "sealed_quantized", "sealed_shared_tail", "shared_ivf_12", "rebuild_flat"]
     if args.methods:
         if not set(args.methods) <= set(modes):
             parser.error("unknown method selection")
@@ -114,8 +114,8 @@ def main():
             name = f"{dataset}-{mode}-p{p}-r{repeat}"
             output = args.output / f"{name}.json"
             is_sealed = mode.startswith("sealed_")
-            is_vsjoin = mode in ("local_only", "prebuilt", "online") or is_sealed
-            online_global = mode == "online" or is_sealed
+            is_vsjoin = mode in ("local_only", "prebuilt", "online", "rebuild_flat") or is_sealed
+            online_global = mode in ("online", "rebuild_flat") or is_sealed
             actual_method = "vsjoin" if is_vsjoin else "shared_ivf" if mode.startswith("shared_ivf_") else mode
             e = dict(env, BRISKFLOW_REPLAY_WARM_ROWS=str(fixture["warm_rows"]),
                      BRISKFLOW_REPLAY_WATERMARK_PERIOD="64",
@@ -131,7 +131,7 @@ def main():
                      else "12" if mode == "shared_ivf_12" else "4")
             cmd = [args.exe, fixture["path"], output, actual_method, str(p),
                    str(threshold), str(fixture["window"]), "2", "0", str(args.metric_level), "0"]
-            if is_sealed:
+            if is_sealed or mode == "rebuild_flat":
                 cmd.append("bf")
             if args.core_budget:
                 cpus = sorted(os.sched_getaffinity(0))

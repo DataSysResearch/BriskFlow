@@ -69,3 +69,8 @@ the finite-probe IVF accuracy trade-off. Global build record counts count
 each row reconstructed at each publication. Packed checks and rejects
 count threshold-eligible records screened by the lower bound, while
 distance verification counts exclude packed scans and centroid distances.
+
+Use the optional rebuild_flat mode to compare a whole-window BF Global
+against sealed_flat. Both validate every candidate with the exact score.
+The rebuild layout re-reads the previous covered range. The sealed
+layout appends only the new range and retains older live ranges.
