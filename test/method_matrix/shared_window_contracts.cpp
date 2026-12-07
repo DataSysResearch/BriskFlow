@@ -73,7 +73,13 @@ void checkConcurrent(JoinAlgorithm algorithm) {
     }
     std::sort(result.begin(), result.end());
     std::sort(expected.begin(), expected.end());
-    require(result == expected);
+    if (algorithm == JoinAlgorithm::HNSW) {
+        require(std::adjacent_find(result.begin(), result.end()) == result.end());
+        require(std::includes(expected.begin(), expected.end(), result.begin(), result.end()));
+        require(result.size() * 100 >= expected.size() * 95);
+    } else {
+        require(result == expected);
+    }
 
     window.advanceWatermarks(100, 100);
     require(window.insertAndProbe(record(10000, 100, 0), 0).empty());
@@ -84,7 +90,7 @@ void checkConcurrent(JoinAlgorithm algorithm) {
         require(false);
     } catch (const std::invalid_argument&) {
     }
-    std::cout << (algorithm == JoinAlgorithm::IVF ? "Shared IVF" : "Shared BF")
+    std::cout << (algorithm == JoinAlgorithm::HNSW ? "Shared HNSW" : algorithm == JoinAlgorithm::IVF ? "Shared IVF" : "Shared BF")
               << " verified " << expected.size() << " unordered pairs and expiry\n";
 }
 }  // namespace
@@ -92,4 +98,5 @@ void checkConcurrent(JoinAlgorithm algorithm) {
 int main() {
     checkConcurrent(JoinAlgorithm::BRUTEFORCE);
     checkConcurrent(JoinAlgorithm::IVF);
+    checkConcurrent(JoinAlgorithm::HNSW);
 }

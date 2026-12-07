@@ -111,6 +111,79 @@ inline double squaredAcceptLimit(double threshold, double alpha, int dimensions)
     return std::max(0.0, squared - rounding * std::max(1.0, squared));
 }
 
+
+inline float squaredL2F32Fast(const float* a, const float* b, int dim) {
+    int offset = 0;
+    float sum = 0.0f;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float32x4_t acc0 = vdupq_n_f32(0.0f);
+    float32x4_t acc1 = vdupq_n_f32(0.0f);
+    float32x4_t acc2 = vdupq_n_f32(0.0f);
+    float32x4_t acc3 = vdupq_n_f32(0.0f);
+    for (; offset + 16 <= dim; offset += 16) {
+        const float32x4_t d0 = vsubq_f32(vld1q_f32(a + offset), vld1q_f32(b + offset));
+        const float32x4_t d1 = vsubq_f32(vld1q_f32(a + offset + 4), vld1q_f32(b + offset + 4));
+        const float32x4_t d2 = vsubq_f32(vld1q_f32(a + offset + 8), vld1q_f32(b + offset + 8));
+        const float32x4_t d3 = vsubq_f32(vld1q_f32(a + offset + 12), vld1q_f32(b + offset + 12));
+        acc0 = vfmaq_f32(acc0, d0, d0);
+        acc1 = vfmaq_f32(acc1, d1, d1);
+        acc2 = vfmaq_f32(acc2, d2, d2);
+        acc3 = vfmaq_f32(acc3, d3, d3);
+    }
+    for (; offset + 4 <= dim; offset += 4) {
+        const float32x4_t d0 = vsubq_f32(vld1q_f32(a + offset), vld1q_f32(b + offset));
+        acc0 = vfmaq_f32(acc0, d0, d0);
+    }
+    sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+#endif
+    for (; offset < dim; ++offset) {
+        const float diff = a[offset] - b[offset];
+        sum += diff * diff;
+    }
+    return sum;
+}
+
+inline double squaredL2Float32(const float* a, const float* b, int dim) {
+    int offset = 0;
+    double squared = 0.0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    float64x2_t acc0 = vdupq_n_f64(0.0);
+    float64x2_t acc1 = vdupq_n_f64(0.0);
+    float64x2_t acc2 = vdupq_n_f64(0.0);
+    float64x2_t acc3 = vdupq_n_f64(0.0);
+    for (; offset + 8 <= dim; offset += 8) {
+        const float32x4_t va0 = vld1q_f32(a + offset);
+        const float32x4_t vb0 = vld1q_f32(b + offset);
+        const float32x4_t va1 = vld1q_f32(a + offset + 4);
+        const float32x4_t vb1 = vld1q_f32(b + offset + 4);
+        const float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(va0)), vcvt_f64_f32(vget_low_f32(vb0)));
+        const float64x2_t d1 = vsubq_f64(vcvt_high_f64_f32(va0), vcvt_high_f64_f32(vb0));
+        const float64x2_t d2 = vsubq_f64(vcvt_f64_f32(vget_low_f32(va1)), vcvt_f64_f32(vget_low_f32(vb1)));
+        const float64x2_t d3 = vsubq_f64(vcvt_high_f64_f32(va1), vcvt_high_f64_f32(vb1));
+        acc0 = vfmaq_f64(acc0, d0, d0);
+        acc1 = vfmaq_f64(acc1, d1, d1);
+        acc2 = vfmaq_f64(acc2, d2, d2);
+        acc3 = vfmaq_f64(acc3, d3, d3);
+    }
+    squared = vaddvq_f64(vaddq_f64(vaddq_f64(acc0, acc1), vaddq_f64(acc2, acc3)));
+#endif
+    for (; offset < dim; ++offset) {
+        const double diff = static_cast<double>(a[offset]) - static_cast<double>(b[offset]);
+        squared += diff * diff;
+    }
+    return squared;
+}
+
+inline double fastL2Distance(const VectorData& a, const VectorData& b, ComputeEngine& engine) {
+    if (a.type_ == DataType::Float32 && b.type_ == DataType::Float32 && a.dim_ == b.dim_ && a.dim_ > 0) {
+        return std::sqrt(squaredL2Float32(
+            reinterpret_cast<const float*>(a.data_.get()),
+            reinterpret_cast<const float*>(b.data_.get()),
+            a.dim_));
+    }
+    return engine.EuclideanDistance(a, b);
+}
+
 struct Probe {
     const VectorRecord& record;
     uint64_t sequence;

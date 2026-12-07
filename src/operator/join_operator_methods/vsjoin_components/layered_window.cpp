@@ -1,5 +1,6 @@
 #include "operator/join_operator_methods/vsjoin_components/layered_window.h"
 
+#include "operator/join_operator_methods/concurrent_range_hnsw.h"
 #include "operator/join_operator_methods/join_record_blocks.h"
 #include "operator/join_operator_methods/vsjoin_components/quantized_range.h"
 #include "utils/logger.h"
@@ -205,18 +206,30 @@ struct VSJoinLayeredWindow::Impl {
     Impl(const JoinStrategyConfig& config, size_t owners, int64_t width)
         : shard_count(owners * 2), shards(std::make_unique<Shard[]>(shard_count)),
           window(width), threshold(config.similarity_threshold), alpha(config.similarity_alpha),
+          local_type(config.vsjoin_local_index_type),
           lists(config.vsjoin_global_index_type == VSJoinIndexType::IVF ? config.ivf_nlist : 1),
           layout(config.vsjoin_global_layout),
           rebuild_threshold(config.vsjoin_rebuild_threshold),
           interval(config.vsjoin_rebuild_interval_ms) {
         if (!owners || width < 0 ||
-            config.vsjoin_local_index_type != VSJoinIndexType::BRUTEFORCE ||
             config.vsjoin_global_index_type == VSJoinIndexType::HNSW || lists < 1 || !rebuild_threshold) {
-            throw std::invalid_argument("VSJoin supports Local BF and Global BF or IVF");
+            throw std::invalid_argument("VSJoin Global HNSW not yet enabled in Stage 4a");
         }
         if (layout != VSJoinGlobalLayout::REBUILD &&
             config.vsjoin_global_index_type != VSJoinIndexType::BRUTEFORCE) {
             throw std::invalid_argument("sealed Global layouts require the flat BF index type");
+        }
+        if (local_type == VSJoinIndexType::IVF) {
+            const size_t local_nlist = static_cast<size_t>(std::max(1, config.ivf_nlist));
+            const size_t local_nprobes = static_cast<size_t>(std::clamp(config.ivf_nprobes, 1, std::max(1, config.ivf_nlist)));
+            for (size_t s = 0; s < 2; ++s) {
+                local_ivf[s] = std::make_unique<OnlineLocalIVF>(local_nlist, local_nprobes);
+            }
+        } else if (local_type == VSJoinIndexType::HNSW) {
+            for (size_t s = 0; s < 2; ++s) {
+                local_hnsw[s] = std::make_unique<ConcurrentRangeHNSW>(
+                    config.hnsw_m, config.hnsw_ef_construction, config.hnsw_ef_search);
+            }
         }
         for (auto& watermark : watermarks) {
             watermark.store(kMinTime, std::memory_order_relaxed);
@@ -248,17 +261,29 @@ struct VSJoinLayeredWindow::Impl {
 
     uint64_t append(const Record& record, size_t side, size_t owner) {
         Metric::Timer total(Metric::WindowInsert);
-        auto& shard = shards[2 * owner + side];
-        Metric::Timer index(Metric::IndexInsert);
-        std::lock_guard lock(shard.mutex);
-        if (record->timestamp_ < watermarks[side].load()) {
-            throw std::invalid_argument("VSJoin input is older than its completed watermark");
+        uint64_t sequence = 0;
+        if (local_type == VSJoinIndexType::BRUTEFORCE) {
+            auto& shard = shards[2 * owner + side];
+            Metric::Timer index(Metric::IndexInsert);
+            std::lock_guard lock(shard.mutex);
+            if (record->timestamp_ < watermarks[side].load()) {
+                throw std::invalid_argument("VSJoin input is older than its completed watermark");
+            }
+            auto& block = writableBlock(shard.blocks);
+            // Publish the sequence while holding this shard's mutex. A reader with
+            // a greater sequence must take the same mutex before taking its view.
+            sequence = next_sequence.fetch_add(1);
+            appendEntry(block, {record, sequence});
+        } else if (local_type == VSJoinIndexType::IVF) {
+            Metric::Timer index(Metric::IndexInsert);
+            sequence = local_ivf[side]->insertAndAssignSequence(record, next_sequence, watermarks[side]);
+        } else {
+            if (record->timestamp_ < watermarks[side].load(std::memory_order_acquire)) {
+                throw std::invalid_argument("VSJoin input is older than its completed watermark");
+            }
+            Metric::Timer index(Metric::IndexInsert);
+            sequence = local_hnsw[side]->insertAndAssignSequence(record, next_sequence);
         }
-        auto& block = writableBlock(shard.blocks);
-        // Publish the sequence while holding this shard's mutex. A reader with
-        // a greater sequence must take the same mutex before taking its view.
-        const auto sequence = next_sequence.fetch_add(1);
-        appendEntry(block, {record, sequence});
         if (interval.count() > 0 && (sequence + 1) % rebuild_threshold == 0) {
             wake.notify_one();
         }
@@ -402,7 +427,7 @@ struct VSJoinLayeredWindow::Impl {
                     }
                     continue;
                 }
-                const double to_center = probe.engine.EuclideanDistance(record->data_, list.centroid->data_);
+                const double to_center = fastL2Distance(record->data_, list.centroid->data_, probe.engine);
                 if (!std::isfinite(to_center) || !std::isfinite(list.postings.back().distance)) {
                     for (const auto& posting : list.postings) {
                         probe.verify(posting.entry);
@@ -425,12 +450,18 @@ struct VSJoinLayeredWindow::Impl {
         probe.comparisons = 0;
         {
             Metric::Timer local(Metric::LocalQuery);
-            std::vector<BlockView> view;
-            {
-                Metric::Timer timer(Metric::StateSnapshot);
-                snapshot(other, cut, lo, hi, view);
+            if (local_type == VSJoinIndexType::BRUTEFORCE) {
+                std::vector<BlockView> view;
+                {
+                    Metric::Timer timer(Metric::StateSnapshot);
+                    snapshot(other, cut, lo, hi, view);
+                }
+                probe.scan(view, cut);
+            } else if (local_type == VSJoinIndexType::IVF) {
+                local_ivf[other]->query(probe, cut);
+            } else {
+                local_hnsw[other]->rangeSearch(probe, cut);
             }
-            probe.scan(view, cut);
         }
         Metric::record(Metric::VSLocalComparisons, 0, probe.comparisons);
         return std::move(probe.matches);
@@ -462,7 +493,7 @@ struct VSJoinLayeredWindow::Impl {
             size_t closest = 0;
             double best = std::numeric_limits<double>::infinity();
             for (size_t i = 0; i < count; ++i) {
-                double d = engine.EuclideanDistance(item.record->data_, result[i].centroid->data_);
+                double d = fastL2Distance(item.record->data_, result[i].centroid->data_, engine);
                 if (d < best) {
                     best = d;
                     closest = i;
@@ -496,15 +527,21 @@ struct VSJoinLayeredWindow::Impl {
             Metric::Timer timer(Metric::RebuildSnapshot);
             for (size_t side = 0; side < 2; ++side) {
                 const auto lo = lower[side];
-                std::vector<BlockView> view;
-                snapshot(side, first, lo, kMaxTime, view);
-                for (const auto& entry : view) {
-                    for (size_t i = 0; i < entry.size; ++i) {
-                        const auto& item = entry.block->entries[i];
-                        if (item.sequence >= first && item.sequence < next->cut && item.record->timestamp_ >= lo) {
-                            records[side].push_back(item);
+                if (local_type == VSJoinIndexType::BRUTEFORCE) {
+                    std::vector<BlockView> view;
+                    snapshot(side, first, lo, kMaxTime, view);
+                    for (const auto& entry : view) {
+                        for (size_t i = 0; i < entry.size; ++i) {
+                            const auto& item = entry.block->entries[i];
+                            if (item.sequence >= first && item.sequence < next->cut && item.record->timestamp_ >= lo) {
+                                records[side].push_back(item);
+                            }
                         }
                     }
+                } else if (local_type == VSJoinIndexType::IVF) {
+                    local_ivf[side]->snapshot(first, next->cut, lo, records[side]);
+                } else {
+                    local_hnsw[side]->collectRange(first, next->cut, lo, records[side]);
                 }
             }
         }
@@ -553,10 +590,20 @@ struct VSJoinLayeredWindow::Impl {
         watermarks[1].store(right);
         const std::array<int64_t, 2> expiry{lowerBound(right, window), lowerBound(left, window)};
         uint64_t removed = 0;
-        for (size_t i = 0; i < shard_count; ++i) {
-            auto& shard = shards[i];
-            std::lock_guard shard_lock(shard.mutex);
-            removed += expireBlocks(shard.blocks, expiry[i % 2]);
+        if (local_type == VSJoinIndexType::BRUTEFORCE) {
+            for (size_t i = 0; i < shard_count; ++i) {
+                auto& shard = shards[i];
+                std::lock_guard shard_lock(shard.mutex);
+                removed += expireBlocks(shard.blocks, expiry[i % 2]);
+            }
+        } else if (local_type == VSJoinIndexType::IVF) {
+            for (size_t s = 0; s < 2; ++s) {
+                removed += local_ivf[s]->expire(expiry[s]);
+            }
+        } else {
+            for (size_t s = 0; s < 2; ++s) {
+                removed += local_hnsw[s]->expire(expiry[s]);
+            }
         }
         Metric::record(Metric::VSEvicted, 0, removed);
         expiry_version.fetch_add(1);
@@ -566,6 +613,9 @@ struct VSJoinLayeredWindow::Impl {
     const std::unique_ptr<Shard[]> shards;
     const int64_t window;
     const double threshold, alpha;
+    const VSJoinIndexType local_type;
+    std::array<std::unique_ptr<OnlineLocalIVF>, 2> local_ivf;
+    std::array<std::unique_ptr<ConcurrentRangeHNSW>, 2> local_hnsw;
     const int lists;
     const VSJoinGlobalLayout layout;
     const size_t rebuild_threshold;

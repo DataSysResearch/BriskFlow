@@ -47,8 +47,12 @@ int main(int argc,char** argv){
  const bool zero_copy_join=setting("BRISKFLOW_REPLAY_ZERO_COPY_JOIN",0)!=0;
  const bool local_collector=setting("BRISKFLOW_REPLAY_LOCAL_COLLECTOR",0)!=0;
  c.use_completed_watermarks=setting("BRISKFLOW_REPLAY_SHARED_REFERENCE",0) &&
-   (method=="shared_bf"||method=="shared_ivf");
+   (method=="shared_bf"||method=="shared_ivf"||method=="shared_hnsw");
+ c.ivf_nlist=setting("BRISKFLOW_REPLAY_IVF_NLIST",c.ivf_nlist);
  c.ivf_nprobes=setting("BRISKFLOW_REPLAY_IVF_NPROBES",c.ivf_nprobes);
+ c.hnsw_m=setting("BRISKFLOW_REPLAY_HNSW_M",c.hnsw_m);
+ c.hnsw_ef_construction=setting("BRISKFLOW_REPLAY_HNSW_EF_CONSTRUCTION",c.hnsw_ef_construction);
+ c.hnsw_ef_search=setting("BRISKFLOW_REPLAY_HNSW_EF_SEARCH",c.hnsw_ef_search);
  c.vsjoin_rebuild_interval_ms=setting("BRISKFLOW_REPLAY_REBUILD_MS",1000);
  c.vsjoin_rebuild_threshold=setting("BRISKFLOW_REPLAY_REBUILD_COUNT",1000);
  c.vsjoin_local_shards=setting("BRISKFLOW_REPLAY_LOCAL_SHARDS",0);

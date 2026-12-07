@@ -24,9 +24,13 @@ VSJoinLayeredWindow::Record makeRecord(uint64_t uid, int64_t time, float scalar)
                                     reinterpret_cast<char*>(&scalar));
 }
 
-void checkBoundaries(VSJoinIndexType index, VSJoinGlobalLayout layout = VSJoinGlobalLayout::REBUILD) {
+void checkBoundaries(VSJoinIndexType index, VSJoinGlobalLayout layout = VSJoinGlobalLayout::REBUILD,
+                     VSJoinIndexType local = VSJoinIndexType::BRUTEFORCE) {
     JoinStrategyConfig config;
     config.ivf_nlist = 4;
+    config.ivf_nprobes = 4;
+    config.vsjoin_local_index_type = local;
+    config.vsjoin_local_index_type = local;
     config.vsjoin_global_index_type = index;
     config.vsjoin_global_layout = layout;
     config.vsjoin_rebuild_interval_ms = 0;
@@ -53,9 +57,12 @@ void checkBoundaries(VSJoinIndexType index, VSJoinGlobalLayout layout = VSJoinGl
     }
 }
 
-void checkConcurrentPublication(VSJoinGlobalLayout layout, size_t shards) {
+void checkConcurrentPublication(VSJoinGlobalLayout layout, size_t shards,
+                                VSJoinIndexType local = VSJoinIndexType::BRUTEFORCE) {
     JoinStrategyConfig config;
     config.ivf_nlist = 4;
+    config.ivf_nprobes = 4;
+    config.vsjoin_local_index_type = local;
     config.vsjoin_rebuild_interval_ms = 0;
     config.similarity_threshold = 0.99;
     config.vsjoin_global_layout = layout;
@@ -119,7 +126,13 @@ void checkConcurrentPublication(VSJoinGlobalLayout layout, size_t shards) {
     require(generations > 0);
     std::sort(actual.begin(), actual.end());
     std::sort(expected.begin(), expected.end());
-    require(actual == expected);
+    if (local == VSJoinIndexType::HNSW) {
+        require(std::adjacent_find(actual.begin(), actual.end()) == actual.end());
+        require(std::includes(expected.begin(), expected.end(), actual.begin(), actual.end()));
+        require(actual.size() * 100 >= expected.size() * 95);
+    } else {
+        require(actual == expected);
+    }
     std::cout << "concurrent rebuilds=" << generations << " unique pairs=" << actual.size() << '\n';
 }
 }  // namespace
@@ -133,5 +146,9 @@ int main() {
     checkConcurrentPublication(VSJoinGlobalLayout::SEALED, 8);
     checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 8);
     checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1);
+    checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::QUANTIZED, VSJoinIndexType::IVF);
+    checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::QUANTIZED, VSJoinIndexType::HNSW);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::IVF);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::HNSW);
     std::cout << "VSJoin layered contracts passed\n";
 }

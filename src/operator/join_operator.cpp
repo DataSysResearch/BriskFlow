@@ -1082,7 +1082,7 @@ void JoinOperator::initializeWithStrategyConfig(const RuntimeContext& context) {
     }
 
     if (strategy_config_.use_completed_watermarks && strategy_config_.window_state_type == WindowStateType::SHARED &&
-        (strategy_config_.algorithm == JoinAlgorithm::BRUTEFORCE || strategy_config_.algorithm == JoinAlgorithm::IVF)) {
+        (strategy_config_.algorithm == JoinAlgorithm::BRUTEFORCE || strategy_config_.algorithm == JoinAlgorithm::IVF || strategy_config_.algorithm == JoinAlgorithm::HNSW)) {
         if (strategy_config_.similarity_mode == SimilarityMode::NORMALIZED) {
             throw std::invalid_argument("shared join with completed watermarks uses exponential L2 similarity");
         }
