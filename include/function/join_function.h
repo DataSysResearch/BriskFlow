@@ -10,6 +10,7 @@
 
 namespace sageFlow {
   using JoinFunc = std::function<std::unique_ptr<VectorRecord>(std::unique_ptr<VectorRecord> &, std::unique_ptr<VectorRecord> &)>;
+  using ConstJoinFunc = std::function<std::unique_ptr<VectorRecord>(const VectorRecord &, const VectorRecord &)>;
 
   // 线程安全的滑动窗口类
   class ThreadSafeSlidingWindow {
@@ -120,6 +121,9 @@ namespace sageFlow {
         -> Response override;
   
     auto setJoinFunc(JoinFunc join_func) -> void;
+    auto setConstJoinFunc(ConstJoinFunc join_func) -> void;
+    auto hasConstJoinFunc() const -> bool;
+    auto ExecuteConst(const VectorRecord &left, const VectorRecord &right) -> std::unique_ptr<VectorRecord>;
   
     auto getOtherStream() -> std::shared_ptr<Stream> &;
 
@@ -137,6 +141,7 @@ namespace sageFlow {
 
    private:
     JoinFunc join_func_;
+    ConstJoinFunc const_join_func_;
     int dim_ = 0;
     std::shared_ptr<Stream> other_stream_ = nullptr;
     // TODO : 把Window逻辑扩展

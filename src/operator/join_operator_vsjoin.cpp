@@ -51,7 +51,18 @@ void JoinOperator::applyRecordWindowJoin(Response&& input, int slot, Collector& 
 
     std::vector<std::unique_ptr<VectorRecord>> outputs;
     outputs.reserve(matches.size());
+    const bool use_const_join = join_func_->hasConstJoinFunc();
     for (const auto& candidate : matches) {
+        if (use_const_join) {
+            NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::JoinFunction);
+            MetricsTimer invoke(metrics.join_function_ns);
+            metrics_increment(metrics.join_function_count);
+            auto out = join_func_->ExecuteConst(left ? *record : *candidate, left ? *candidate : *record);
+            if (out) {
+                outputs.push_back(std::move(out));
+            }
+            continue;
+        }
         Response lhs, rhs;
         {
             NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::FilterCopy);

@@ -44,6 +44,8 @@ int main(int argc,char** argv){
  const int watermark_period=setting("BRISKFLOW_REPLAY_WATERMARK_PERIOD",0);
  const int seed_global=setting("BRISKFLOW_REPLAY_PREBUILD",0);
  const bool ordered_warmup=setting("BRISKFLOW_REPLAY_ORDERED_WARMUP",0);
+ const bool zero_copy_join=setting("BRISKFLOW_REPLAY_ZERO_COPY_JOIN",0)!=0;
+ const bool local_collector=setting("BRISKFLOW_REPLAY_LOCAL_COLLECTOR",0)!=0;
  c.use_completed_watermarks=setting("BRISKFLOW_REPLAY_SHARED_REFERENCE",0) &&
    (method=="shared_bf"||method=="shared_ivf");
  c.ivf_nprobes=setting("BRISKFLOW_REPLAY_IVF_NPROBES",c.ivf_nprobes);
@@ -65,7 +67,14 @@ int main(int argc,char** argv){
   uint64_t ids[2]={l->uid_,r->uid_};
   return std::make_unique<VectorRecord>(l->uid_^r->uid_,std::max(l->timestamp_,r->timestamp_),2,DataType::Int64,reinterpret_cast<char*>(ids));
  },dim);
- dynamic_cast<JoinFunction*>(f.get())->setWindow(window,1);
+ auto* jf=dynamic_cast<JoinFunction*>(f.get());
+ jf->setWindow(window,1);
+ if(zero_copy_join){
+  jf->setConstJoinFunc([](const VectorRecord& l,const VectorRecord& r){
+   uint64_t ids[2]={l.uid_,r.uid_};
+   return std::make_unique<VectorRecord>(l.uid_^r.uid_,std::max(l.timestamp_,r.timestamp_),2,DataType::Int64,reinterpret_cast<char*>(ids));
+  });
+ }
  B::reset(level);JoinMetrics::instance().reset();auto init_start=B::now();
  auto op=std::make_shared<JoinOperator>(f,cm,c);op->setSlots(0,1);op->open(RuntimeContext(0,p));
  uint64_t init_ns=B::now()-init_start;
@@ -78,7 +87,21 @@ int main(int argc,char** argv){
  uint64_t router_setup_ns=B::now()-router_setup_start;
  std::vector<std::unique_ptr<Queue>> queues;for(int i=0;i<p;++i)queues.push_back(std::make_unique<Queue>());
  std::mutex output_mu;std::set<std::pair<uint64_t,uint64_t>> pairs;uint64_t raw=0;
+ std::vector<std::vector<std::pair<uint64_t,uint64_t>>> worker_pairs(p);
  Collector collector([&](std::unique_ptr<Response> response,int){B::Timer sink(B::Sink);uint64_t ids[2];std::memcpy(ids,response->record_->data_.data_.get(),16);std::lock_guard lk(output_mu);++raw;pairs.insert({ids[0],ids[1]});});collector.set_slot_size(1);
+ std::vector<std::unique_ptr<Collector>> worker_collectors;
+ if(local_collector){
+  worker_collectors.reserve(p);
+  for(int i=0;i<p;++i){
+   worker_pairs[i].reserve(4096);
+   auto wc=std::make_unique<Collector>([&,i](std::unique_ptr<Response> response,int){
+    B::Timer sink(B::Sink);uint64_t ids[2];std::memcpy(ids,response->record_->data_.data_.get(),16);
+    worker_pairs[i].emplace_back(ids[0],ids[1]);
+   });
+   wc->set_slot_size(1);
+   worker_collectors.push_back(std::move(wc));
+  }
+ }
  std::atomic<bool> failed{false};
  std::atomic<uint64_t> completed{0};std::exception_ptr error;std::mutex error_mu;
  std::vector<uint64_t> submitted(2*n);
@@ -88,7 +111,7 @@ int main(int argc,char** argv){
  for(int i=0;i<p;++i)workers.emplace_back([&,i]{
   try{for(;;){Task task;{std::unique_lock lk(queues[i]->mu);queues[i]->cv.wait(lk,[&]{return queues[i]->finished||!queues[i]->tasks.empty();});if(queues[i]->tasks.empty())break;task=std::move(queues[i]->tasks.front());queues[i]->tasks.pop_front();}
    if(level)B::record(B::QueueResidence,B::now()-task.enqueued);
-   op->apply(std::move(task.response),task.side,collector,RuntimeContext(i,p));
+   op->apply(std::move(task.response),task.side,local_collector?*worker_collectors[i]:collector,RuntimeContext(i,p));
    auto& finish=finished_ns[task.input];auto at=B::now();auto previous=finish.load(std::memory_order_relaxed);
    while(previous<at&&!finish.compare_exchange_weak(previous,at,std::memory_order_relaxed)){}
    ++worker_completed[i];++completed;
@@ -129,6 +152,7 @@ int main(int argc,char** argv){
  }
  for(auto& q:queues){{std::lock_guard lk(q->mu);q->finished=true;}q->cv.notify_one();}
  for(auto& t:workers)t.join();B::flush();uint64_t execution_ns=B::now()-timed_start;
+ if(local_collector){for(const auto& wp:worker_pairs){raw+=wp.size();for(const auto& pr:wp)pairs.insert(pr);}}
  auto close_start=B::now();op.reset();uint64_t close_ns=B::now()-close_start;
  if(error)std::rethrow_exception(error);
  std::vector<uint64_t> latencies;

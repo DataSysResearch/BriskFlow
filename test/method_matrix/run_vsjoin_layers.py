@@ -65,6 +65,8 @@ def main():
     parser.add_argument("--warm-rows", type=int)
     parser.add_argument("--sealed", action="store_true")
     parser.add_argument("--core-budget", action="store_true", help="Use exactly P CPUs for a P-worker case")
+    parser.add_argument("--fast-emit", action="store_true", help="Enable zero-copy JoinFunction and lock-free per-worker collector")
+    parser.add_argument("--watermark-period", type=int, default=64, help="Rows between watermark drains (0 disables periodic drains)")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, SAGEFLOW_LOG_LEVEL="error", SAGEFLOW_EVICTION_MULTIPLIER="1.5")
@@ -103,7 +105,7 @@ def main():
         "shared_ivf_parameters": {"nlist": 16, "full_nprobes": 16, "limited_nprobes": [4, 12] if args.sealed else [4]}
         if args.fair_shared else None,
         "per_case_cpu_budget": args.core_budget,
-        "watermark_period_rows": 64, "online_rebuild_updates": 128,
+        "watermark_period_rows": args.watermark_period, "fast_emit": args.fast_emit, "online_rebuild_updates": 128,
         "online_rebuild_interval_ms": 1000, "scope": "Native JoinOperator, FIFO replay, synchronous pair collector",
     }, indent=2) + "\n")
     rows = []
@@ -118,7 +120,9 @@ def main():
             online_global = mode in ("online", "rebuild_flat") or is_sealed
             actual_method = "vsjoin" if is_vsjoin else "shared_ivf" if mode.startswith("shared_ivf_") else mode
             e = dict(env, BRISKFLOW_REPLAY_WARM_ROWS=str(fixture["warm_rows"]),
-                     BRISKFLOW_REPLAY_WATERMARK_PERIOD="64",
+                     BRISKFLOW_REPLAY_WATERMARK_PERIOD=str(args.watermark_period),
+                     BRISKFLOW_REPLAY_ZERO_COPY_JOIN=str(int(args.fast_emit)),
+                     BRISKFLOW_REPLAY_LOCAL_COLLECTOR=str(int(args.fast_emit)),
                      BRISKFLOW_REPLAY_PREBUILD=str(int((mode == "prebuilt" or online_global))),
                      BRISKFLOW_REPLAY_REBUILD_MS="1000" if online_global else "0",
                      BRISKFLOW_REPLAY_REBUILD_COUNT="128",
