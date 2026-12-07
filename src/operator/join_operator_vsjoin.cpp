@@ -52,39 +52,57 @@ void JoinOperator::applyRecordWindowJoin(Response&& input, int slot, Collector& 
     std::vector<std::unique_ptr<VectorRecord>> outputs;
     outputs.reserve(matches.size());
     const bool use_const_join = join_func_->hasConstJoinFunc();
-    for (const auto& candidate : matches) {
+    if (!matches.empty()) {
         if (use_const_join) {
             NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::JoinFunction);
             MetricsTimer invoke(metrics.join_function_ns);
-            metrics_increment(metrics.join_function_count);
-            auto out = join_func_->ExecuteConst(left ? *record : *candidate, left ? *candidate : *record);
-            if (out) {
-                outputs.push_back(std::move(out));
+            for (const auto& candidate : matches) {
+                auto out = join_func_->ExecuteConst(left ? *record : *candidate, left ? *candidate : *record);
+                if (out) {
+                    outputs.push_back(std::move(out));
+                }
             }
-            continue;
-        }
-        Response lhs, rhs;
-        {
-            NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::FilterCopy);
-            lhs = Response{ResponseType::Record, std::make_unique<VectorRecord>(left ? *record : *candidate)};
-            rhs = Response{ResponseType::Record, std::make_unique<VectorRecord>(left ? *candidate : *record)};
-        }
-        NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::JoinFunction);
-        MetricsTimer invoke(metrics.join_function_ns);
-        metrics_increment(metrics.join_function_count);
-        auto result = join_func_->Execute(lhs, rhs);
-        if (result.record_) {
-            outputs.push_back(std::move(result.record_));
+#ifdef SAGEFLOW_ENABLE_METRICS
+            metrics.join_function_count.fetch_add(matches.size(), std::memory_order_relaxed);
+#endif
+        } else {
+            for (const auto& candidate : matches) {
+                Response lhs, rhs;
+                {
+                    NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::FilterCopy);
+                    lhs = Response{ResponseType::Record, std::make_unique<VectorRecord>(left ? *record : *candidate)};
+                    rhs = Response{ResponseType::Record, std::make_unique<VectorRecord>(left ? *candidate : *record)};
+                }
+                NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::JoinFunction);
+                MetricsTimer invoke(metrics.join_function_ns);
+                auto result = join_func_->Execute(lhs, rhs);
+                if (result.record_) {
+                    outputs.push_back(std::move(result.record_));
+                }
+            }
+#ifdef SAGEFLOW_ENABLE_METRICS
+            metrics.join_function_count.fetch_add(matches.size(), std::memory_order_relaxed);
+#endif
         }
     }
-    NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::Emit);
-    MetricsTimer emit(metrics.emit_ns);
-    for (auto& output : outputs) {
-        collector.collect(std::make_unique<Response>(ResponseType::Record, std::move(output)),
-                          left_slot_id_);
-        metrics_increment(metrics.total_emits);
-        metrics_increment(metrics.emit_count);
-        metrics_record_e2e_latency(apply_enter_ns);
+    if (!outputs.empty()) {
+        NativeJoinBreakdown::Timer timer(NativeJoinBreakdown::Emit);
+        MetricsTimer emit(metrics.emit_ns);
+        const size_t emitted = outputs.size();
+        for (auto& output : outputs) {
+            collector.collect(std::make_unique<Response>(ResponseType::Record, std::move(output)),
+                              left_slot_id_);
+        }
+#ifdef SAGEFLOW_ENABLE_METRICS
+        metrics.total_emits.fetch_add(emitted, std::memory_order_relaxed);
+        metrics.emit_count.fetch_add(emitted, std::memory_order_relaxed);
+        if (apply_enter_ns > 0) {
+            const uint64_t latency = ScopedAccumulateAtomic::now_ns() - apply_enter_ns;
+            metrics.e2e_latency_ns.fetch_add(latency * emitted, std::memory_order_relaxed);
+            metrics.e2e_latency_count.fetch_add(emitted, std::memory_order_relaxed);
+            metrics.recordE2ELatencySample(latency);
+        }
+#endif
     }
     metrics_increment(left ? metrics.window_records_left_completed : metrics.window_records_right_completed);
 }
