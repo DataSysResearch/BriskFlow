@@ -13,6 +13,7 @@
 #include <deque>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
 #include <thread>
 
 namespace sageFlow {
@@ -68,6 +69,134 @@ struct Generation {
     uint64_t cut = 0;  // Exclusive: all admitted sequence numbers below cut were considered.
     std::array<std::vector<List>, 2> sides;
     std::array<std::vector<std::shared_ptr<const FrozenRange>>, 2> ranges;
+};
+
+// Lock-free Epoch-Based Reclamation (EBR) for immutable Generation publication.
+// Replaces libstdc++'s spinlock-backed std::atomic<std::shared_ptr<const Generation>>
+// on ARM64 with wait-free per-thread padded reader slots and deferred reclamation.
+class GenerationEBR {
+public:
+    static constexpr size_t kMaxSlots = 256;
+    static constexpr uint64_t kInactive = std::numeric_limits<uint64_t>::max();
+
+    struct alignas(64) ReaderSlot {
+        std::atomic<bool> claimed{false};
+        std::atomic<uint64_t> epoch{kInactive};
+    };
+
+    class ReadGuard {
+    public:
+        ReadGuard(GenerationEBR& ebr) : ebr_(&ebr) {
+            slot_ = ebr.acquireSlot();
+            if (slot_) {
+                const uint64_t e = ebr.global_epoch_.load(std::memory_order_acquire);
+                slot_->epoch.store(e, std::memory_order_seq_cst);
+                gen_ = ebr.current_.load(std::memory_order_seq_cst);
+            } else {
+                // Overflow fallback (only if >256 distinct concurrent threads)
+                fallback_lock_ = std::shared_lock<std::shared_mutex>(ebr.fallback_mutex_);
+                gen_ = ebr.current_.load(std::memory_order_acquire);
+            }
+        }
+
+        ~ReadGuard() {
+            if (slot_) {
+                slot_->epoch.store(kInactive, std::memory_order_release);
+                slot_->claimed.store(false, std::memory_order_release);
+            }
+        }
+
+        ReadGuard(const ReadGuard&) = delete;
+        ReadGuard& operator=(const ReadGuard&) = delete;
+
+        const Generation* get() const { return gen_; }
+
+    private:
+        GenerationEBR* ebr_ = nullptr;
+        ReaderSlot* slot_ = nullptr;
+        std::shared_lock<std::shared_mutex> fallback_lock_;
+        const Generation* gen_ = nullptr;
+    };
+
+    GenerationEBR() = default;
+
+    ~GenerationEBR() {
+        const Generation* cur = current_.exchange(nullptr, std::memory_order_acq_rel);
+        delete cur;
+        for (auto& item : retired_) {
+            delete item.ptr;
+        }
+        retired_.clear();
+    }
+
+    // Must be called under build_mutex (single publisher).
+    const Generation* currentUnsafe() const {
+        return current_.load(std::memory_order_acquire);
+    }
+
+    // Must be called under build_mutex (single publisher).
+    void publish(std::unique_ptr<Generation> next) {
+        const Generation* raw_next = next.release();
+        const Generation* old = current_.exchange(raw_next, std::memory_order_seq_cst);
+        const uint64_t retired_epoch = global_epoch_.fetch_add(1, std::memory_order_seq_cst);
+        if (old != nullptr) {
+            retired_.push_back({old, retired_epoch});
+        }
+        reclaim();
+    }
+
+    // Must be called under build_mutex.
+    void reclaim() {
+        if (retired_.empty()) {
+            return;
+        }
+        uint64_t min_epoch = global_epoch_.load(std::memory_order_seq_cst);
+        for (size_t i = 0; i < kMaxSlots; ++i) {
+            const uint64_t e = slots_[i].epoch.load(std::memory_order_seq_cst);
+            if (e < min_epoch) {
+                min_epoch = e;
+            }
+        }
+        std::unique_lock<std::shared_mutex> fallback_barrier(fallback_mutex_, std::try_to_lock);
+        if (!fallback_barrier.owns_lock()) {
+            return;
+        }
+        size_t keep = 0;
+        for (size_t i = 0; i < retired_.size(); ++i) {
+            if (retired_[i].retire_epoch < min_epoch) {
+                delete retired_[i].ptr;
+            } else {
+                retired_[keep++] = retired_[i];
+            }
+        }
+        retired_.resize(keep);
+    }
+
+private:
+    struct Retired {
+        const Generation* ptr;
+        uint64_t retire_epoch;
+    };
+
+    ReaderSlot* acquireSlot() {
+        // Hash thread id to spread starting probe and avoid slot-0 contention.
+        const size_t start = std::hash<std::thread::id>{}(std::this_thread::get_id()) % kMaxSlots;
+        for (size_t step = 0; step < kMaxSlots; ++step) {
+            auto& slot = slots_[(start + step) % kMaxSlots];
+            bool expected = false;
+            if (!slot.claimed.load(std::memory_order_relaxed) &&
+                slot.claimed.compare_exchange_strong(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+                return &slot;
+            }
+        }
+        return nullptr;
+    }
+
+    std::atomic<const Generation*> current_{nullptr};
+    std::atomic<uint64_t> global_epoch_{1};
+    std::array<ReaderSlot, kMaxSlots> slots_{};
+    std::shared_mutex fallback_mutex_;
+    std::vector<Retired> retired_;
 };
 
 }  // namespace
@@ -253,7 +382,8 @@ struct VSJoinLayeredWindow::Impl {
         const auto lo = lowerBound(record->timestamp_, window);
         const auto hi = upperBound(record->timestamp_, window);
         const auto other = 1 - side;
-        const auto generation = global.load();
+        GenerationEBR::ReadGuard gen_guard(global_ebr);
+        const Generation* generation = gen_guard.get();
         const auto cut = generation ? generation->cut : 0;
         Probe probe{*record, sequence, lo, hi, threshold, alpha, 0, {}, {}};
         Metric::Timer query(Metric::CandidateFetch);
@@ -350,13 +480,14 @@ struct VSJoinLayeredWindow::Impl {
 
     bool rebuild() {
         std::lock_guard build_lock(build_mutex);
-        auto next = std::make_shared<Generation>();
+        auto next = std::make_unique<Generation>();
         next->cut = next_sequence.load();
         const auto expiry = expiry_version.load();
         if (next->cut == published_cut.load() && expiry == built_expiry) {
+            global_ebr.reclaim();
             return false;
         }
-        const auto previous = layout == VSJoinGlobalLayout::REBUILD ? nullptr : global.load();
+        const Generation* previous = layout == VSJoinGlobalLayout::REBUILD ? nullptr : global_ebr.currentUnsafe();
         const auto first = previous ? previous->cut : 0;
         const std::array<int64_t, 2> lower{
             lowerBound(watermarks[1].load(), window), lowerBound(watermarks[0].load(), window)};
@@ -403,7 +534,7 @@ struct VSJoinLayeredWindow::Impl {
         {
             Metric::Timer timer(Metric::RebuildPublish);
             published_cut.store(next->cut);
-            global.store(std::move(next));
+            global_ebr.publish(std::move(next));
             built_expiry = expiry;
         }
         return true;
@@ -440,7 +571,7 @@ struct VSJoinLayeredWindow::Impl {
     const size_t rebuild_threshold;
     const std::chrono::milliseconds interval;
     std::atomic<uint64_t> next_sequence{0}, published_cut{0}, expiry_version{0};
-    std::atomic<std::shared_ptr<const Generation>> global;
+    GenerationEBR global_ebr;
     std::array<std::atomic<int64_t>, 2> watermarks;
     std::mutex watermark_mutex, build_mutex, wake_mutex;
     std::condition_variable_any wake;
