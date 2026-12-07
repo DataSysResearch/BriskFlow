@@ -11,6 +11,10 @@
 #include <deque>
 #include <limits>
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace sageFlow::join_detail {
 
 using Record = std::shared_ptr<const VectorRecord>;
@@ -97,6 +101,16 @@ inline double squaredRejectionLimit(double threshold, double alpha, int dimensio
     return squared + rounding * std::max(1.0, squared);
 }
 
+inline double squaredAcceptLimit(double threshold, double alpha, int dimensions) {
+    if (!(threshold >= std::numeric_limits<double>::min() && threshold <= 1 && alpha > 0 && std::isfinite(alpha))) {
+        return -1.0;
+    }
+    const double radius = -std::log(threshold) / alpha;
+    const double squared = radius * radius;
+    const double rounding = 16.0 * std::max(4, dimensions) * std::numeric_limits<double>::epsilon();
+    return std::max(0.0, squared - rounding * std::max(1.0, squared));
+}
+
 struct Probe {
     const VectorRecord& record;
     uint64_t sequence;
@@ -137,11 +151,53 @@ struct Probe {
         NativeJoinBreakdown::Timer distance(NativeJoinBreakdown::Distance);
         const auto* a = reinterpret_cast<const float*>(query.data_.get());
         const auto* b = reinterpret_cast<const float*>(candidate.data_.get());
-        constexpr int batch = 16;
+        const int dim = query.dim_;
         int offset = 0;
-        double squared = 0;
-        while (offset < query.dim_) {
-            const int end = offset + std::min(batch, query.dim_ - offset);
+        double squared = 0.0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float64x2_t acc0 = vdupq_n_f64(0.0);
+        float64x2_t acc1 = vdupq_n_f64(0.0);
+        float64x2_t acc2 = vdupq_n_f64(0.0);
+        float64x2_t acc3 = vdupq_n_f64(0.0);
+        constexpr int kNeonBatch = 32;
+        while (offset + 8 <= dim) {
+            const int batch_end = std::min(dim & ~7, offset + kNeonBatch);
+            for (; offset + 8 <= batch_end; offset += 8) {
+                const float32x4_t va0 = vld1q_f32(a + offset);
+                const float32x4_t vb0 = vld1q_f32(b + offset);
+                const float32x4_t va1 = vld1q_f32(a + offset + 4);
+                const float32x4_t vb1 = vld1q_f32(b + offset + 4);
+                const float64x2_t d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(va0)), vcvt_f64_f32(vget_low_f32(vb0)));
+                const float64x2_t d1 = vsubq_f64(vcvt_high_f64_f32(va0), vcvt_high_f64_f32(vb0));
+                const float64x2_t d2 = vsubq_f64(vcvt_f64_f32(vget_low_f32(va1)), vcvt_f64_f32(vget_low_f32(vb1)));
+                const float64x2_t d3 = vsubq_f64(vcvt_high_f64_f32(va1), vcvt_high_f64_f32(vb1));
+                acc0 = vfmaq_f64(acc0, d0, d0);
+                acc1 = vfmaq_f64(acc1, d1, d1);
+                acc2 = vfmaq_f64(acc2, d2, d2);
+                acc3 = vfmaq_f64(acc3, d3, d3);
+            }
+            const float64x2_t sum01 = vaddq_f64(acc0, acc1);
+            const float64x2_t sum23 = vaddq_f64(acc2, acc3);
+            squared = vaddvq_f64(vaddq_f64(sum01, sum23));
+            if (squared > reject_above) {
+                return false;
+            }
+        }
+        for (; offset < dim; ++offset) {
+            const double difference = static_cast<double>(a[offset]) - static_cast<double>(b[offset]);
+            squared += difference * difference;
+        }
+        if (squared > reject_above) {
+            return false;
+        }
+        if (squared < accept_below) {
+            return true;
+        }
+        return engine.Similarity(query, candidate, alpha) >= threshold;
+#else
+        constexpr int batch = 16;
+        while (offset < dim) {
+            const int end = offset + std::min(batch, dim - offset);
             for (; offset < end; ++offset) {
                 const double difference = static_cast<double>(a[offset]) - static_cast<double>(b[offset]);
                 squared += difference * difference;
@@ -151,9 +207,11 @@ struct Probe {
             }
         }
         return std::exp(-alpha * std::sqrt(squared)) >= threshold;
+#endif
     }
 
     ComputeEngine engine;
     const double reject_above = squaredRejectionLimit(threshold, alpha, record.data_.dim_);
+    const double accept_below = squaredAcceptLimit(threshold, alpha, record.data_.dim_);
 };
 }  // namespace sageFlow::join_detail

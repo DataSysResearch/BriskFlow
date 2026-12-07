@@ -146,8 +146,11 @@ struct VSJoinLayeredWindow::Impl {
     }
 
     void scanFrozen(Probe& probe, const std::vector<std::shared_ptr<const FrozenRange>>& ranges) const {
-        QuantizedQuery query{probe.record.data_, probe.reject_above, {}, std::numeric_limits<int>::min(), false, 0};
+        QuantizedQuery query{probe.record.data_, probe.reject_above, {}, std::numeric_limits<int>::min(), false, 0, 0};
         uint64_t screened = 0, rejected = 0;
+        constexpr size_t kBlockRows = QuantizedRange::kBlockRows;
+        constexpr size_t kTileDims = QuantizedRange::kTileDims;
+
         for (const auto& range : ranges) {
             if (range->min_time > probe.hi || range->max_time < probe.lo) {
                 continue;
@@ -159,20 +162,81 @@ struct VSJoinLayeredWindow::Impl {
                 }
                 continue;
             }
-            const size_t dim = range->quantized.dimensions;
-            const auto* row = range->quantized.codes.data();
-            for (size_t i = 0; i < range->entries.size(); ++i, row += dim) {
-                const auto& item = range->entries[i];
-                const auto ts = range->times[i];
-                if (item.sequence >= probe.sequence || ts < probe.lo || ts > probe.hi) {
+            const size_t n = range->entries.size();
+            const size_t dim = static_cast<size_t>(range->quantized.dimensions);
+            const size_t ntiles = range->quantized.numTiles();
+            const int8_t* tiled_base = range->quantized.tiled_codes.data();
+            const int8_t* qcodes = query.codes.data();
+            const uint32_t limit_u32 = query.scaled_limit_u32;
+
+            uint64_t range_screened = 0;
+            uint64_t range_rejected = 0;
+            bool bypass_quant = false;
+
+            size_t block_offset = 0;
+            for (size_t base = 0; base < n; base += kBlockRows) {
+                const size_t rows = std::min(kBlockRows, n - base);
+                const size_t block_bytes = rows * dim;
+
+                if (bypass_quant) {
+                    for (size_t r = 0; r < rows; ++r) {
+                        const auto& item = range->entries[base + r];
+                        const auto ts = range->times[base + r];
+                        if (item.sequence < probe.sequence && ts >= probe.lo && ts <= probe.hi) {
+                            probe.verify(item);
+                        }
+                    }
+                    block_offset += block_bytes;
                     continue;
                 }
-                ++screened;
-                if (quantizedSquaredLowerBound(query.codes.data(), row, dim) > query.scaled_limit) {
-                    ++rejected;
-                } else {
-                    probe.verify(item);
+
+                uint16_t active_mask = 0;
+                uint32_t partial[kBlockRows];
+                for (size_t r = 0; r < rows; ++r) {
+                    const auto& item = range->entries[base + r];
+                    const auto ts = range->times[base + r];
+                    if (item.sequence < probe.sequence && ts >= probe.lo && ts <= probe.hi) {
+                        active_mask |= static_cast<uint16_t>(1U << r);
+                        partial[r] = 0;
+                        ++screened;
+                        ++range_screened;
+                    }
                 }
+                if (active_mask == 0) {
+                    block_offset += block_bytes;
+                    continue;
+                }
+
+                size_t tile_offset = block_offset;
+                for (size_t t = 0; t < ntiles && active_mask != 0; ++t) {
+                    const size_t d0 = t * kTileDims;
+                    const size_t dlen = std::min(kTileDims, dim - d0);
+                    const int8_t* qtile = qcodes + d0;
+                    const int8_t* rtile_base = tiled_base + tile_offset;
+                    uint16_t mask = active_mask;
+                    while (mask != 0) {
+                        const unsigned r = static_cast<unsigned>(__builtin_ctz(mask));
+                        mask &= static_cast<uint16_t>(mask - 1);
+                        partial[r] += quantizedSquaredLowerBoundChunk(qtile, rtile_base + r * dlen, dlen);
+                        if (partial[r] > limit_u32) {
+                            active_mask &= static_cast<uint16_t>(~(1U << r));
+                            ++rejected;
+                            ++range_rejected;
+                        }
+                    }
+                    tile_offset += rows * dlen;
+                }
+
+                while (active_mask != 0) {
+                    const unsigned r = static_cast<unsigned>(__builtin_ctz(active_mask));
+                    active_mask &= static_cast<uint16_t>(active_mask - 1);
+                    probe.verify(range->entries[base + r]);
+                }
+
+                if (n >= 64 && range_screened >= 24 && range_rejected * 4 < range_screened) {
+                    bypass_quant = true;
+                }
+                block_offset += block_bytes;
             }
         }
         if (screened) {
