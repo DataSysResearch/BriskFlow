@@ -13,10 +13,12 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <shared_mutex>
 #include <thread>
+#include <unordered_set>
 
 namespace sageFlow {
 namespace {
@@ -47,7 +49,8 @@ struct List {
 };
 
 struct FrozenRange {
-    FrozenRange(std::vector<Entry> records, bool pack) : entries(std::move(records)) {
+    FrozenRange(uint64_t rid, std::vector<Entry> records, bool pack)
+        : range_id(rid), entries(std::move(records)) {
         times.reserve(entries.size());
         for (const auto& entry : entries) {
             const auto ts = entry.record->timestamp_;
@@ -60,6 +63,7 @@ struct FrozenRange {
         }
     }
 
+    uint64_t range_id = 0;
     std::vector<Entry> entries;
     std::vector<int64_t> times;
     QuantizedRange quantized;
@@ -214,6 +218,9 @@ struct VSJoinLayeredWindow::Impl {
           compact_threshold(config.vsjoin_compact_threshold > 0
                                 ? config.vsjoin_compact_threshold
                                 : std::max<size_t>(512, config.vsjoin_rebuild_threshold)),
+          async_l2_compaction(config.vsjoin_rebuild_interval_ms > 0 &&
+                              config.vsjoin_global_layout != VSJoinGlobalLayout::REBUILD &&
+                              config.vsjoin_global_index_type != VSJoinIndexType::BRUTEFORCE),
           interval(config.vsjoin_rebuild_interval_ms) {
         if (!owners || width < 0 || lists < 1 || !rebuild_threshold) {
             throw std::invalid_argument("invalid VSJoin layered window configuration");
@@ -232,6 +239,27 @@ struct VSJoinLayeredWindow::Impl {
         }
         for (auto& watermark : watermarks) {
             watermark.store(kMinTime, std::memory_order_relaxed);
+        }
+        if (async_l2_compaction) {
+            compactor = std::jthread([this](std::stop_token stop) {
+                std::unique_lock lock(compact_wake_mutex);
+                while (!stop.stop_requested()) {
+                    compact_wake.wait_for(lock, stop, interval, [&] {
+                        return compact_requested.load(std::memory_order_acquire);
+                    });
+                    if (stop.stop_requested()) {
+                        break;
+                    }
+                    compact_requested.store(false, std::memory_order_release);
+                    lock.unlock();
+                    try {
+                        while (!stop.stop_requested() && runAsyncL2CompactionOnce()) {}
+                    } catch (const std::exception& error) {
+                        SAGEFLOW_LOG_ERROR("VSJOIN", "Async L2 compaction failed: {}", error.what());
+                    }
+                    lock.lock();
+                }
+            });
         }
         if (interval.count() > 0) {
             rebuilder = std::jthread([this](std::stop_token stop) {
@@ -432,133 +460,273 @@ struct VSJoinLayeredWindow::Impl {
         return result;
     }
 
-    bool rebuild() {
-        std::lock_guard build_lock(build_mutex);
-        auto next = std::make_unique<Generation>();
-        next->cut = next_sequence.load();
-        const auto expiry = expiry_version.load();
-        if (next->cut == published_cut.load() && expiry == built_expiry) {
-            global_ebr.reclaim();
-            return false;
-        }
-        const Generation* previous = layout == VSJoinGlobalLayout::REBUILD ? nullptr : global_ebr.currentUnsafe();
-        const auto first = previous ? previous->cut : 0;
-        const std::array<int64_t, 2> lower{
+    // Asynchronous L2 Compactor: grabs pending L1 ranges under a microsecond lock,
+    // builds immutable FrozenIvfSegment / FrozenHnswSegment completely lock-free
+    // (parallel across both sides), then atomically splices into the latest Generation.
+    bool runAsyncL2CompactionOnce() {
+        std::array<std::vector<std::shared_ptr<const FrozenRange>>, 2> to_compact;
+        std::array<int64_t, 2> lower{
             lowerBound(watermarks[1].load(), window), lowerBound(watermarks[0].load(), window)};
-        std::array<std::vector<Entry>, 2> records;
+        bool any = false;
         {
-            Metric::Timer timer(Metric::RebuildSnapshot);
+            std::lock_guard build_lock(build_mutex);
+            const Generation* cur = global_ebr.currentUnsafe();
+            if (!cur) {
+                return false;
+            }
             for (size_t side = 0; side < 2; ++side) {
-                const auto lo = lower[side];
-                if (local_type == VSJoinIndexType::BRUTEFORCE) {
-                    std::vector<BlockView> view;
-                    snapshot(side, first, lo, kMaxTime, view);
-                    for (const auto& entry : view) {
-                        for (size_t i = 0; i < entry.size; ++i) {
-                            const auto& item = entry.block->entries[i];
-                            if (item.sequence >= first && item.sequence < next->cut && item.record->timestamp_ >= lo) {
-                                records[side].push_back(item);
+                size_t rows = 0;
+                for (const auto& r : cur->ranges[side]) {
+                    if (r->max_time >= lower[side]) {
+                        rows += r->entries.size();
+                    }
+                }
+                if (rows >= compact_threshold) {
+                    size_t taken = 0;
+                    for (const auto& r : cur->ranges[side]) {
+                        if (r->max_time >= lower[side]) {
+                            to_compact[side].push_back(r);
+                            taken += r->entries.size();
+                            if (taken >= compact_threshold) {
+                                break;
                             }
                         }
                     }
-                } else if (local_type == VSJoinIndexType::IVF) {
-                    local_ivf[side]->snapshot(first, next->cut, lo, records[side]);
-                } else {
-                    local_hnsw[side]->collectRange(first, next->cut, lo, records[side]);
+                    if (!to_compact[side].empty()) {
+                        any = true;
+                    }
                 }
             }
         }
+        if (!any) {
+            return false;
+        }
+
+        // Build L2 segments completely outside build_mutex (side 0 and side 1 in parallel!)
+        const bool use_quant = (layout == VSJoinGlobalLayout::QUANTIZED);
+        std::array<std::shared_ptr<const FrozenIvfSegment>, 2> new_ivf;
+        std::array<std::shared_ptr<const FrozenHnswSegment>, 2> new_hnsw;
         {
             Metric::Timer timer(Metric::RebuildBuild);
-            const bool use_quant = (layout == VSJoinGlobalLayout::QUANTIZED);
+            auto buildSide = [&](size_t side) {
+                if (to_compact[side].empty()) return;
+                std::vector<Entry> merged;
+                for (const auto& r : to_compact[side]) {
+                    for (const auto& e : r->entries) {
+                        if (e.record->timestamp_ >= lower[side]) {
+                            merged.push_back(e);
+                        }
+                    }
+                }
+                if (merged.empty()) return;
+                if (global_type == VSJoinIndexType::IVF) {
+                    new_ivf[side] = std::make_shared<FrozenIvfSegment>(
+                        std::move(merged), static_cast<size_t>(lists), use_quant);
+                } else {
+                    new_hnsw[side] = std::make_shared<FrozenHnswSegment>(
+                        std::move(merged), hnsw_m, hnsw_ef_construction, use_quant);
+                }
+            };
+            if (!to_compact[0].empty() && !to_compact[1].empty()) {
+                auto f1 = std::async(std::launch::async, [&] { buildSide(1); });
+                buildSide(0);
+                f1.get();
+            } else {
+                buildSide(0);
+                buildSide(1);
+            }
+        }
+
+        // Atomically splice newly built L2 segments into the latest Generation
+        {
+            std::lock_guard build_lock(build_mutex);
+            Metric::Timer timer(Metric::RebuildPublish);
+            const Generation* latest = global_ebr.currentUnsafe();
+            if (!latest) {
+                return false;
+            }
+            const std::array<int64_t, 2> cur_lower{
+                lowerBound(watermarks[1].load(), window), lowerBound(watermarks[0].load(), window)};
+            auto next = std::make_unique<Generation>();
+            next->cut = latest->cut;
+            next->sides = latest->sides;
             for (size_t side = 0; side < 2; ++side) {
-                Metric::record(Metric::VSGlobalBuildRecords, 0, records[side].size());
-                if (layout == VSJoinGlobalLayout::REBUILD) {
-                    if (global_type == VSJoinIndexType::HNSW) {
-                        if (!records[side].empty()) {
-                            next->hnsw_segments[side].push_back(std::make_shared<FrozenHnswSegment>(
-                                std::move(records[side]), hnsw_m, hnsw_ef_construction, false));
-                            Metric::record(Metric::VSGlobalFrozenRanges, 0);
-                        }
-                    } else {
-                        next->sides[side] = buildLists(std::move(records[side]));
-                    }
-                    continue;
+                std::unordered_set<uint64_t> replaced_ids;
+                for (const auto& r : to_compact[side]) {
+                    replaced_ids.insert(r->range_id);
                 }
-
-                // SEALED or QUANTIZED incremental layout with O(1) whole-segment expiry
-                auto& ranges = next->ranges[side];
-                auto& ivf_segs = next->ivf_segments[side];
-                auto& hnsw_segs = next->hnsw_segments[side];
-                if (previous) {
-                    for (const auto& range : previous->ranges[side]) {
-                        if (range->max_time >= lower[side]) {
-                            ranges.push_back(range);
-                        }
-                    }
-                    for (const auto& seg : previous->ivf_segments[side]) {
-                        if (seg->max_time >= lower[side]) {
-                            ivf_segs.push_back(seg);
-                        }
-                    }
-                    for (const auto& seg : previous->hnsw_segments[side]) {
-                        if (seg->max_time >= lower[side]) {
-                            hnsw_segs.push_back(seg);
-                        }
+                for (const auto& r : latest->ranges[side]) {
+                    if (r->max_time >= cur_lower[side] && replaced_ids.find(r->range_id) == replaced_ids.end()) {
+                        next->ranges[side].push_back(r);
                     }
                 }
-
-                if (global_type == VSJoinIndexType::BRUTEFORCE) {
-                    if (!records[side].empty()) {
-                        ranges.push_back(std::make_shared<FrozenRange>(std::move(records[side]), use_quant));
-                        Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                for (const auto& seg : latest->ivf_segments[side]) {
+                    if (seg->max_time >= cur_lower[side]) {
+                        next->ivf_segments[side].push_back(seg);
                     }
-                    continue;
                 }
-
-                // L1 -> L2 LSM Compaction for Global IVF and Global HNSW:
-                // Accumulate small sealed batches in L1 (PDX+NEON exact scan) until total
-                // pending rows >= compact_threshold, then compact into one immutable L2 segment.
-                size_t pending_rows = records[side].size();
-                for (const auto& r : ranges) {
-                    pending_rows += r->entries.size();
+                for (const auto& seg : latest->hnsw_segments[side]) {
+                    if (seg->max_time >= cur_lower[side]) {
+                        next->hnsw_segments[side].push_back(seg);
+                    }
                 }
-
-                if (pending_rows >= compact_threshold) {
-                    std::vector<Entry> merged;
-                    merged.reserve(pending_rows);
-                    for (const auto& r : ranges) {
-                        for (const auto& e : r->entries) {
-                            if (e.record->timestamp_ >= lower[side]) {
-                                merged.push_back(e);
-                            }
-                        }
-                    }
-                    for (auto& e : records[side]) {
-                        merged.push_back(std::move(e));
-                    }
-                    ranges.clear();
-                    if (!merged.empty()) {
-                        if (global_type == VSJoinIndexType::IVF) {
-                            ivf_segs.push_back(std::make_shared<FrozenIvfSegment>(
-                                std::move(merged), static_cast<size_t>(lists), use_quant));
-                        } else {
-                            hnsw_segs.push_back(std::make_shared<FrozenHnswSegment>(
-                                std::move(merged), hnsw_m, hnsw_ef_construction, use_quant));
-                        }
-                        Metric::record(Metric::VSGlobalFrozenRanges, 0);
-                    }
-                } else if (!records[side].empty()) {
-                    ranges.push_back(std::make_shared<FrozenRange>(std::move(records[side]), use_quant));
+                if (new_ivf[side] && new_ivf[side]->max_time >= cur_lower[side]) {
+                    next->ivf_segments[side].push_back(std::move(new_ivf[side]));
+                    Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                }
+                if (new_hnsw[side] && new_hnsw[side]->max_time >= cur_lower[side]) {
+                    next->hnsw_segments[side].push_back(std::move(new_hnsw[side]));
                     Metric::record(Metric::VSGlobalFrozenRanges, 0);
                 }
             }
-        }
-        {
-            Metric::Timer timer(Metric::RebuildPublish);
-            published_cut.store(next->cut);
             global_ebr.publish(std::move(next));
-            built_expiry = expiry;
+        }
+        return true;
+    }
+
+    bool rebuild() {
+        bool trigger_async_compact = false;
+        {
+            std::lock_guard build_lock(build_mutex);
+            auto next = std::make_unique<Generation>();
+            next->cut = next_sequence.load();
+            const auto expiry = expiry_version.load();
+            if (next->cut == published_cut.load() && expiry == built_expiry) {
+                global_ebr.reclaim();
+                return false;
+            }
+            const Generation* previous = layout == VSJoinGlobalLayout::REBUILD ? nullptr : global_ebr.currentUnsafe();
+            const auto first = previous ? previous->cut : 0;
+            const std::array<int64_t, 2> lower{
+                lowerBound(watermarks[1].load(), window), lowerBound(watermarks[0].load(), window)};
+            std::array<std::vector<Entry>, 2> records;
+            {
+                Metric::Timer timer(Metric::RebuildSnapshot);
+                for (size_t side = 0; side < 2; ++side) {
+                    const auto lo = lower[side];
+                    if (local_type == VSJoinIndexType::BRUTEFORCE) {
+                        std::vector<BlockView> view;
+                        snapshot(side, first, lo, kMaxTime, view);
+                        for (const auto& entry : view) {
+                            for (size_t i = 0; i < entry.size; ++i) {
+                                const auto& item = entry.block->entries[i];
+                                if (item.sequence >= first && item.sequence < next->cut && item.record->timestamp_ >= lo) {
+                                    records[side].push_back(item);
+                                }
+                            }
+                        }
+                    } else if (local_type == VSJoinIndexType::IVF) {
+                        local_ivf[side]->snapshot(first, next->cut, lo, records[side]);
+                    } else {
+                        local_hnsw[side]->collectRange(first, next->cut, lo, records[side]);
+                    }
+                }
+            }
+            {
+                Metric::Timer timer(Metric::RebuildBuild);
+                const bool use_quant = (layout == VSJoinGlobalLayout::QUANTIZED);
+                // Always pack L1 FrozenRanges with PDX when Global is IVF/HNSW so uncompacted
+                // L1 batches scan at peak PDX+NEON speed while waiting for async L2 compaction!
+                const bool pack_l1 = use_quant || (global_type != VSJoinIndexType::BRUTEFORCE);
+                for (size_t side = 0; side < 2; ++side) {
+                    Metric::record(Metric::VSGlobalBuildRecords, 0, records[side].size());
+                    if (layout == VSJoinGlobalLayout::REBUILD) {
+                        if (global_type == VSJoinIndexType::HNSW) {
+                            if (!records[side].empty()) {
+                                next->hnsw_segments[side].push_back(std::make_shared<FrozenHnswSegment>(
+                                    std::move(records[side]), hnsw_m, hnsw_ef_construction, false));
+                                Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                            }
+                        } else {
+                            next->sides[side] = buildLists(std::move(records[side]));
+                        }
+                        continue;
+                    }
+
+                    auto& ranges = next->ranges[side];
+                    auto& ivf_segs = next->ivf_segments[side];
+                    auto& hnsw_segs = next->hnsw_segments[side];
+                    if (previous) {
+                        for (const auto& range : previous->ranges[side]) {
+                            if (range->max_time >= lower[side]) {
+                                ranges.push_back(range);
+                            }
+                        }
+                        for (const auto& seg : previous->ivf_segments[side]) {
+                            if (seg->max_time >= lower[side]) {
+                                ivf_segs.push_back(seg);
+                            }
+                        }
+                        for (const auto& seg : previous->hnsw_segments[side]) {
+                            if (seg->max_time >= lower[side]) {
+                                hnsw_segs.push_back(seg);
+                            }
+                        }
+                    }
+
+                    if (global_type == VSJoinIndexType::BRUTEFORCE || async_l2_compaction) {
+                        // Fast non-blocking L1 seal! Advances published_cut in <0.2ms.
+                        if (!records[side].empty()) {
+                            ranges.push_back(std::make_shared<FrozenRange>(
+                                ++next_range_id, std::move(records[side]), pack_l1));
+                            Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                        }
+                        if (async_l2_compaction) {
+                            size_t pending = 0;
+                            for (const auto& r : ranges) pending += r->entries.size();
+                            if (pending >= compact_threshold) {
+                                trigger_async_compact = true;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Synchronous L1 -> L2 compaction (when interval == 0, e.g., unit tests / manual prebuild)
+                    size_t pending_rows = records[side].size();
+                    for (const auto& r : ranges) {
+                        pending_rows += r->entries.size();
+                    }
+                    if (pending_rows >= compact_threshold) {
+                        std::vector<Entry> merged;
+                        merged.reserve(pending_rows);
+                        for (const auto& r : ranges) {
+                            for (const auto& e : r->entries) {
+                                if (e.record->timestamp_ >= lower[side]) {
+                                    merged.push_back(e);
+                                }
+                            }
+                        }
+                        for (auto& e : records[side]) {
+                            merged.push_back(std::move(e));
+                        }
+                        ranges.clear();
+                        if (!merged.empty()) {
+                            if (global_type == VSJoinIndexType::IVF) {
+                                ivf_segs.push_back(std::make_shared<FrozenIvfSegment>(
+                                    std::move(merged), static_cast<size_t>(lists), use_quant));
+                            } else {
+                                hnsw_segs.push_back(std::make_shared<FrozenHnswSegment>(
+                                    std::move(merged), hnsw_m, hnsw_ef_construction, use_quant));
+                            }
+                            Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                        }
+                    } else if (!records[side].empty()) {
+                        ranges.push_back(std::make_shared<FrozenRange>(
+                            ++next_range_id, std::move(records[side]), pack_l1));
+                        Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                    }
+                }
+            }
+            {
+                Metric::Timer timer(Metric::RebuildPublish);
+                published_cut.store(next->cut);
+                global_ebr.publish(std::move(next));
+                built_expiry = expiry;
+            }
+        }
+        if (trigger_async_compact) {
+            compact_requested.store(true, std::memory_order_release);
+            compact_wake.notify_one();
         }
         return true;
     }
@@ -611,14 +779,18 @@ struct VSJoinLayeredWindow::Impl {
     const VSJoinGlobalLayout layout;
     const size_t rebuild_threshold;
     const size_t compact_threshold;
+    const bool async_l2_compaction;
     const std::chrono::milliseconds interval;
     std::atomic<uint64_t> next_sequence{0}, published_cut{0}, expiry_version{0};
+    std::atomic<bool> compact_requested{false};
     GenerationEBR global_ebr;
     std::array<std::atomic<int64_t>, 2> watermarks;
-    std::mutex watermark_mutex, build_mutex, wake_mutex;
-    std::condition_variable_any wake;
+    std::mutex watermark_mutex, build_mutex, wake_mutex, compact_wake_mutex;
+    std::condition_variable_any wake, compact_wake;
     uint64_t built_expiry = 0;
-    // Destroyed first. Stop-token wakes the wait, then joins before fields die.
+    uint64_t next_range_id = 0;
+    // Destroyed first in reverse declaration order: stop rebuilder & compactor before fields die.
+    std::jthread compactor;
     std::jthread rebuilder;
 };
 

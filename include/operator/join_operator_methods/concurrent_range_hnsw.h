@@ -227,9 +227,10 @@ public:
                 if (ts >= probe.lo && ts <= probe.hi && d2 <= radius_sq_margin) {
                     probe.verify(Entry{node.record, seq});
                 }
-                return true;
             }
-            return false;
+            // Return true for all non-deleted nodes so ef_search bounds graph traversal
+            // even when min_seq > 0 (Local=HNSW after Global sealing).
+            return true;
         };
 
         const bool ep_live = maybeVerify(curr_obj, curr_dist);
