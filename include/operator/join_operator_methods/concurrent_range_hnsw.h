@@ -431,7 +431,8 @@ private:
             }
             bool good = true;
             for (uint32_t existing : selected) {
-                if (pairDist(c.id, existing, engine) < c.dist) {
+                const float d_ex = pairDist(c.id, existing, engine);
+                if (d_ex < c.dist || (c.dist == 0.0f && d_ex == 0.0f)) {
                     good = false;
                     break;
                 }

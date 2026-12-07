@@ -175,6 +175,7 @@ struct JoinStrategyConfig {
     VSJoinIndexType vsjoin_global_index_type = VSJoinIndexType::IVF;
     VSJoinGlobalLayout vsjoin_global_layout = VSJoinGlobalLayout::REBUILD;
     size_t vsjoin_local_shards = 0;  // Zero uses one shard per worker.
+    size_t vsjoin_compact_threshold = 0;  // Zero uses auto L1->L2 compaction threshold for Global IVF/HNSW.
 
     // LSH 分区器参数
     int vsjoin_num_hash_functions = 8;         ///< LSH 哈希函数数量

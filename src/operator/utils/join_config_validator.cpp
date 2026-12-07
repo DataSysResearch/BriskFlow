@@ -750,13 +750,7 @@ void JoinConfigValidator::checkVSJoinConfig(
             "Recommended value: 0.1 for boundary vector detection.");
     }
 
-    if (config.vsjoin_global_index_type == VSJoinIndexType::HNSW) {
-        result.addError("VSJoin Global HNSW does not implement threshold range queries");
-    }
-    if (config.vsjoin_global_layout != VSJoinGlobalLayout::REBUILD &&
-        config.vsjoin_global_index_type != VSJoinIndexType::BRUTEFORCE) {
-        result.addError("vsjoin_global_layout sealed or quantized requires vsjoin_global_index_type bruteforce");
-    }
+    // Stage 4a/4b: Global BF/IVF/HNSW are all supported across REBUILD/SEALED/QUANTIZED layouts.
 
     // Local Index 类型警告：推荐 BruteForce
     if (config.vsjoin_local_index_type != VSJoinIndexType::BRUTEFORCE) {

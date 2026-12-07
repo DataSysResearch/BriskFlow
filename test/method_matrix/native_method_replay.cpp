@@ -56,6 +56,7 @@ int main(int argc,char** argv){
  c.vsjoin_rebuild_interval_ms=setting("BRISKFLOW_REPLAY_REBUILD_MS",1000);
  c.vsjoin_rebuild_threshold=setting("BRISKFLOW_REPLAY_REBUILD_COUNT",1000);
  c.vsjoin_local_shards=setting("BRISKFLOW_REPLAY_LOCAL_SHARDS",0);
+ c.vsjoin_compact_threshold=setting("BRISKFLOW_REPLAY_COMPACT_THRESHOLD",0);
  if(const char* layout=std::getenv("BRISKFLOW_REPLAY_GLOBAL_LAYOUT")){
   std::string name=layout;
   if(name=="sealed")c.vsjoin_global_layout=VSJoinGlobalLayout::SEALED;

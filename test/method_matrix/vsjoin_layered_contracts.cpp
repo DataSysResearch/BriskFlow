@@ -1,5 +1,4 @@
 #include "operator/join_operator_methods/vsjoin_components/layered_window.h"
-#include "utils/metrics/native_join_breakdown.h"
 
 #include <algorithm>
 #include <atomic>
@@ -13,27 +12,24 @@
 using namespace sageFlow;
 
 namespace {
-void require(bool condition) {
-    if (!condition) {
-        throw std::runtime_error("VSJoin contract check failed");
-    }
-}
+#define require(cond) do { if (!(cond)) { std::cerr << "FAIL at line " << __LINE__ << ": " #cond << std::endl; throw std::runtime_error("VSJoin contract check failed"); } } while (0)
 
 VSJoinLayeredWindow::Record makeRecord(uint64_t uid, int64_t time, float scalar) {
     return std::make_shared<VectorRecord>(uid, time, 1, DataType::Float32,
-                                    reinterpret_cast<char*>(&scalar));
+                                          reinterpret_cast<char*>(&scalar));
 }
 
-void checkBoundaries(VSJoinIndexType index, VSJoinGlobalLayout layout = VSJoinGlobalLayout::REBUILD,
-                     VSJoinIndexType local = VSJoinIndexType::BRUTEFORCE) {
+void checkBoundaries(VSJoinIndexType global_index,
+                     VSJoinGlobalLayout layout = VSJoinGlobalLayout::REBUILD,
+                     VSJoinIndexType local_index = VSJoinIndexType::BRUTEFORCE) {
     JoinStrategyConfig config;
     config.ivf_nlist = 4;
     config.ivf_nprobes = 4;
-    config.vsjoin_local_index_type = local;
-    config.vsjoin_local_index_type = local;
-    config.vsjoin_global_index_type = index;
+    config.vsjoin_local_index_type = local_index;
+    config.vsjoin_global_index_type = global_index;
     config.vsjoin_global_layout = layout;
     config.vsjoin_rebuild_interval_ms = 0;
+    config.vsjoin_compact_threshold = 2;
     config.similarity_alpha = 0.1;
     config.similarity_threshold = std::exp(-0.1);
     VSJoinLayeredWindow window(config, 3, 10);
@@ -58,17 +54,17 @@ void checkBoundaries(VSJoinIndexType index, VSJoinGlobalLayout layout = VSJoinGl
 }
 
 void checkConcurrentPublication(VSJoinGlobalLayout layout, size_t shards,
-                                VSJoinIndexType local = VSJoinIndexType::BRUTEFORCE) {
+                                VSJoinIndexType local_index = VSJoinIndexType::BRUTEFORCE,
+                                VSJoinIndexType global_index = VSJoinIndexType::BRUTEFORCE) {
     JoinStrategyConfig config;
     config.ivf_nlist = 4;
     config.ivf_nprobes = 4;
-    config.vsjoin_local_index_type = local;
     config.vsjoin_rebuild_interval_ms = 0;
+    config.vsjoin_compact_threshold = 80;
     config.similarity_threshold = 0.99;
     config.vsjoin_global_layout = layout;
-    if (layout != VSJoinGlobalLayout::REBUILD) {
-        config.vsjoin_global_index_type = VSJoinIndexType::BRUTEFORCE;
-    }
+    config.vsjoin_local_index_type = local_index;
+    config.vsjoin_global_index_type = global_index;
     constexpr size_t owners = 8;
     constexpr size_t records_per_owner = 80;
     constexpr int64_t width = 3;
@@ -126,29 +122,45 @@ void checkConcurrentPublication(VSJoinGlobalLayout layout, size_t shards,
     require(generations > 0);
     std::sort(actual.begin(), actual.end());
     std::sort(expected.begin(), expected.end());
-    if (local == VSJoinIndexType::HNSW) {
+    const bool approx = (local_index == VSJoinIndexType::HNSW || global_index == VSJoinIndexType::HNSW);
+    if (approx) {
         require(std::adjacent_find(actual.begin(), actual.end()) == actual.end());
         require(std::includes(expected.begin(), expected.end(), actual.begin(), actual.end()));
-        require(actual.size() * 100 >= expected.size() * 95);
+        const size_t min_pct = (local_index == VSJoinIndexType::HNSW && global_index == VSJoinIndexType::HNSW) ? 90 : 95;
+        require(actual.size() * 100 >= expected.size() * min_pct);
     } else {
         require(actual == expected);
     }
-    std::cout << "concurrent rebuilds=" << generations << " unique pairs=" << actual.size() << '\n';
+    std::cerr << "concurrent rebuilds=" << generations << " unique pairs=" << actual.size()
+              << "/" << expected.size() << std::endl;
 }
 }  // namespace
 
 int main() {
-    checkBoundaries(VSJoinIndexType::BRUTEFORCE);
-    checkBoundaries(VSJoinIndexType::IVF);
+    // Boundary checks across all Global & Local index types and layouts
+    checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::REBUILD);
+    checkBoundaries(VSJoinIndexType::IVF, VSJoinGlobalLayout::REBUILD);
+    checkBoundaries(VSJoinIndexType::HNSW, VSJoinGlobalLayout::REBUILD);
     checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::SEALED);
     checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::QUANTIZED);
-    checkConcurrentPublication(VSJoinGlobalLayout::REBUILD, 8);
-    checkConcurrentPublication(VSJoinGlobalLayout::SEALED, 8);
-    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 8);
-    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1);
+    checkBoundaries(VSJoinIndexType::IVF, VSJoinGlobalLayout::SEALED);
+    checkBoundaries(VSJoinIndexType::IVF, VSJoinGlobalLayout::QUANTIZED);
+    checkBoundaries(VSJoinIndexType::HNSW, VSJoinGlobalLayout::SEALED);
+    checkBoundaries(VSJoinIndexType::HNSW, VSJoinGlobalLayout::QUANTIZED);
     checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::QUANTIZED, VSJoinIndexType::IVF);
     checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::QUANTIZED, VSJoinIndexType::HNSW);
-    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::IVF);
-    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::HNSW);
-    std::cout << "VSJoin layered contracts passed\n";
+
+    // Concurrent publication + L1->L2 compaction checks
+    checkConcurrentPublication(VSJoinGlobalLayout::REBUILD, 8, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::IVF);
+    checkConcurrentPublication(VSJoinGlobalLayout::REBUILD, 8, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::HNSW);
+    checkConcurrentPublication(VSJoinGlobalLayout::SEALED, 8, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::BRUTEFORCE);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 8, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::BRUTEFORCE);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::BRUTEFORCE);
+    checkConcurrentPublication(VSJoinGlobalLayout::SEALED, 1, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::IVF);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::IVF);
+    checkConcurrentPublication(VSJoinGlobalLayout::SEALED, 1, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::HNSW);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::HNSW);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::IVF, VSJoinIndexType::IVF);
+    checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::HNSW, VSJoinIndexType::HNSW);
+    std::cerr << "VSJoin layered contracts passed\n";
 }

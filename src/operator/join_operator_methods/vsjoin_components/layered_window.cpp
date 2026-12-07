@@ -2,6 +2,7 @@
 
 #include "operator/join_operator_methods/concurrent_range_hnsw.h"
 #include "operator/join_operator_methods/join_record_blocks.h"
+#include "operator/join_operator_methods/vsjoin_components/frozen_segments.h"
 #include "operator/join_operator_methods/vsjoin_components/quantized_range.h"
 #include "utils/logger.h"
 #include "utils/metrics/native_join_breakdown.h"
@@ -70,11 +71,11 @@ struct Generation {
     uint64_t cut = 0;  // Exclusive: all admitted sequence numbers below cut were considered.
     std::array<std::vector<List>, 2> sides;
     std::array<std::vector<std::shared_ptr<const FrozenRange>>, 2> ranges;
+    std::array<std::vector<std::shared_ptr<const FrozenIvfSegment>>, 2> ivf_segments;
+    std::array<std::vector<std::shared_ptr<const FrozenHnswSegment>>, 2> hnsw_segments;
 };
 
 // Lock-free Epoch-Based Reclamation (EBR) for immutable Generation publication.
-// Replaces libstdc++'s spinlock-backed std::atomic<std::shared_ptr<const Generation>>
-// on ARM64 with wait-free per-thread padded reader slots and deferred reclamation.
 class GenerationEBR {
 public:
     static constexpr size_t kMaxSlots = 256;
@@ -94,7 +95,6 @@ public:
                 slot_->epoch.store(e, std::memory_order_seq_cst);
                 gen_ = ebr.current_.load(std::memory_order_seq_cst);
             } else {
-                // Overflow fallback (only if >256 distinct concurrent threads)
                 fallback_lock_ = std::shared_lock<std::shared_mutex>(ebr.fallback_mutex_);
                 gen_ = ebr.current_.load(std::memory_order_acquire);
             }
@@ -130,12 +130,10 @@ public:
         retired_.clear();
     }
 
-    // Must be called under build_mutex (single publisher).
     const Generation* currentUnsafe() const {
         return current_.load(std::memory_order_acquire);
     }
 
-    // Must be called under build_mutex (single publisher).
     void publish(std::unique_ptr<Generation> next) {
         const Generation* raw_next = next.release();
         const Generation* old = current_.exchange(raw_next, std::memory_order_seq_cst);
@@ -146,7 +144,6 @@ public:
         reclaim();
     }
 
-    // Must be called under build_mutex.
     void reclaim() {
         if (retired_.empty()) {
             return;
@@ -180,7 +177,6 @@ private:
     };
 
     ReaderSlot* acquireSlot() {
-        // Hash thread id to spread starting probe and avoid slot-0 contention.
         const size_t start = std::hash<std::thread::id>{}(std::this_thread::get_id()) % kMaxSlots;
         for (size_t step = 0; step < kMaxSlots; ++step) {
             auto& slot = slots_[(start + step) % kMaxSlots];
@@ -207,17 +203,20 @@ struct VSJoinLayeredWindow::Impl {
         : shard_count(owners * 2), shards(std::make_unique<Shard[]>(shard_count)),
           window(width), threshold(config.similarity_threshold), alpha(config.similarity_alpha),
           local_type(config.vsjoin_local_index_type),
-          lists(config.vsjoin_global_index_type == VSJoinIndexType::IVF ? config.ivf_nlist : 1),
+          global_type(config.vsjoin_global_index_type),
+          lists(config.vsjoin_global_index_type == VSJoinIndexType::IVF ? std::max(1, config.ivf_nlist) : 1),
+          ivf_nprobes(static_cast<size_t>(std::clamp(config.ivf_nprobes, 1, std::max(1, config.ivf_nlist)))),
+          hnsw_m(config.hnsw_m),
+          hnsw_ef_construction(config.hnsw_ef_construction),
+          hnsw_ef_search(config.hnsw_ef_search),
           layout(config.vsjoin_global_layout),
           rebuild_threshold(config.vsjoin_rebuild_threshold),
+          compact_threshold(config.vsjoin_compact_threshold > 0
+                                ? config.vsjoin_compact_threshold
+                                : std::max<size_t>(512, config.vsjoin_rebuild_threshold)),
           interval(config.vsjoin_rebuild_interval_ms) {
-        if (!owners || width < 0 ||
-            config.vsjoin_global_index_type == VSJoinIndexType::HNSW || lists < 1 || !rebuild_threshold) {
-            throw std::invalid_argument("VSJoin Global HNSW not yet enabled in Stage 4a");
-        }
-        if (layout != VSJoinGlobalLayout::REBUILD &&
-            config.vsjoin_global_index_type != VSJoinIndexType::BRUTEFORCE) {
-            throw std::invalid_argument("sealed Global layouts require the flat BF index type");
+        if (!owners || width < 0 || lists < 1 || !rebuild_threshold) {
+            throw std::invalid_argument("invalid VSJoin layered window configuration");
         }
         if (local_type == VSJoinIndexType::IVF) {
             const size_t local_nlist = static_cast<size_t>(std::max(1, config.ivf_nlist));
@@ -270,8 +269,6 @@ struct VSJoinLayeredWindow::Impl {
                 throw std::invalid_argument("VSJoin input is older than its completed watermark");
             }
             auto& block = writableBlock(shard.blocks);
-            // Publish the sequence while holding this shard's mutex. A reader with
-            // a greater sequence must take the same mutex before taking its view.
             sequence = next_sequence.fetch_add(1);
             appendEntry(block, {record, sequence});
         } else if (local_type == VSJoinIndexType::IVF) {
@@ -299,103 +296,13 @@ struct VSJoinLayeredWindow::Impl {
         }
     }
 
-    void scanFrozen(Probe& probe, const std::vector<std::shared_ptr<const FrozenRange>>& ranges) const {
-        QuantizedQuery query{probe.record.data_, probe.reject_above, {}, std::numeric_limits<int>::min(), false, 0, 0};
-        uint64_t screened = 0, rejected = 0;
-        constexpr size_t kBlockRows = QuantizedRange::kBlockRows;
-        constexpr size_t kTileDims = QuantizedRange::kTileDims;
-
+    void scanFrozen(Probe& probe, const std::vector<std::shared_ptr<const FrozenRange>>& ranges,
+                    QuantizedQuery& query, uint64_t& screened, uint64_t& rejected) const {
         for (const auto& range : ranges) {
             if (range->min_time > probe.hi || range->max_time < probe.lo) {
                 continue;
             }
-            const bool packed = query.prepare(range->quantized);
-            if (!packed) {
-                for (const auto& item : range->entries) {
-                    probe.verify(item);
-                }
-                continue;
-            }
-            const size_t n = range->entries.size();
-            const size_t dim = static_cast<size_t>(range->quantized.dimensions);
-            const size_t ntiles = range->quantized.numTiles();
-            const int8_t* tiled_base = range->quantized.tiled_codes.data();
-            const int8_t* qcodes = query.codes.data();
-            const uint32_t limit_u32 = query.scaled_limit_u32;
-
-            uint64_t range_screened = 0;
-            uint64_t range_rejected = 0;
-            bool bypass_quant = false;
-
-            size_t block_offset = 0;
-            for (size_t base = 0; base < n; base += kBlockRows) {
-                const size_t rows = std::min(kBlockRows, n - base);
-                const size_t block_bytes = rows * dim;
-
-                if (bypass_quant) {
-                    for (size_t r = 0; r < rows; ++r) {
-                        const auto& item = range->entries[base + r];
-                        const auto ts = range->times[base + r];
-                        if (item.sequence < probe.sequence && ts >= probe.lo && ts <= probe.hi) {
-                            probe.verify(item);
-                        }
-                    }
-                    block_offset += block_bytes;
-                    continue;
-                }
-
-                uint16_t active_mask = 0;
-                uint32_t partial[kBlockRows];
-                for (size_t r = 0; r < rows; ++r) {
-                    const auto& item = range->entries[base + r];
-                    const auto ts = range->times[base + r];
-                    if (item.sequence < probe.sequence && ts >= probe.lo && ts <= probe.hi) {
-                        active_mask |= static_cast<uint16_t>(1U << r);
-                        partial[r] = 0;
-                        ++screened;
-                        ++range_screened;
-                    }
-                }
-                if (active_mask == 0) {
-                    block_offset += block_bytes;
-                    continue;
-                }
-
-                size_t tile_offset = block_offset;
-                for (size_t t = 0; t < ntiles && active_mask != 0; ++t) {
-                    const size_t d0 = t * kTileDims;
-                    const size_t dlen = std::min(kTileDims, dim - d0);
-                    const int8_t* qtile = qcodes + d0;
-                    const int8_t* rtile_base = tiled_base + tile_offset;
-                    uint16_t mask = active_mask;
-                    while (mask != 0) {
-                        const unsigned r = static_cast<unsigned>(__builtin_ctz(mask));
-                        mask &= static_cast<uint16_t>(mask - 1);
-                        partial[r] += quantizedSquaredLowerBoundChunk(qtile, rtile_base + r * dlen, dlen);
-                        if (partial[r] > limit_u32) {
-                            active_mask &= static_cast<uint16_t>(~(1U << r));
-                            ++rejected;
-                            ++range_rejected;
-                        }
-                    }
-                    tile_offset += rows * dlen;
-                }
-
-                while (active_mask != 0) {
-                    const unsigned r = static_cast<unsigned>(__builtin_ctz(active_mask));
-                    active_mask &= static_cast<uint16_t>(active_mask - 1);
-                    probe.verify(range->entries[base + r]);
-                }
-
-                if (n >= 64 && range_screened >= 24 && range_rejected * 4 < range_screened) {
-                    bypass_quant = true;
-                }
-                block_offset += block_bytes;
-            }
-        }
-        if (screened) {
-            Metric::record(Metric::VSGlobalBoundChecks, 0, screened);
-            Metric::record(Metric::VSGlobalBoundRejects, 0, rejected);
+            scanQuantizedEntries(probe, range->entries, range->times, range->quantized, query, screened, rejected);
         }
     }
 
@@ -414,9 +321,29 @@ struct VSJoinLayeredWindow::Impl {
         Metric::Timer query(Metric::CandidateFetch);
         if (generation) {
             Metric::Timer timer(Metric::GlobalQuery);
-            scanFrozen(probe, generation->ranges[other]);
+            QuantizedQuery qquery{probe.record.data_, probe.reject_above, {}, std::numeric_limits<int>::min(), false, 0, 0};
+            uint64_t screened = 0, rejected = 0;
+
+            if (!generation->ranges[other].empty()) {
+                scanFrozen(probe, generation->ranges[other], qquery, screened, rejected);
+            }
+
             const double radius = threshold > 0 && alpha > 0
                 ? -std::log(threshold) / alpha : std::numeric_limits<double>::infinity();
+
+            for (const auto& seg : generation->ivf_segments[other]) {
+                seg->probeSegment(probe, ivf_nprobes, radius, qquery, screened, rejected);
+            }
+
+            for (const auto& seg : generation->hnsw_segments[other]) {
+                seg->rangeSearch(probe, hnsw_ef_search, qquery, screened, rejected);
+            }
+
+            if (screened) {
+                Metric::record(Metric::VSGlobalBoundChecks, 0, screened);
+                Metric::record(Metric::VSGlobalBoundRejects, 0, rejected);
+            }
+
             for (const auto& list : generation->sides[other]) {
                 if (list.min_time > hi || list.max_time < lo) {
                     continue;
@@ -434,8 +361,6 @@ struct VSJoinLayeredWindow::Impl {
                     }
                     continue;
                 }
-                // Allow for rounding in SIMD distances. The score is verified
-                // with the same kernel that is used by the Local scan.
                 const double margin = (to_center + list.postings.back().distance + radius + 1.0) * 1e-4;
                 const double begin = to_center - radius - margin;
                 const double end = to_center + radius + margin;
@@ -479,8 +404,6 @@ struct VSJoinLayeredWindow::Impl {
             }
             return result;
         }
-        // Choose seeds in sequence order so sharding does not bias sampling
-        // toward a single owner. Each list is a radial index around its seed.
         std::sort(records.begin(), records.end(),
                   [](const Entry& a, const Entry& b) { return a.sequence < b.sequence; });
         const size_t count = std::min(static_cast<size_t>(lists), records.size());
@@ -547,23 +470,86 @@ struct VSJoinLayeredWindow::Impl {
         }
         {
             Metric::Timer timer(Metric::RebuildBuild);
+            const bool use_quant = (layout == VSJoinGlobalLayout::QUANTIZED);
             for (size_t side = 0; side < 2; ++side) {
                 Metric::record(Metric::VSGlobalBuildRecords, 0, records[side].size());
                 if (layout == VSJoinGlobalLayout::REBUILD) {
-                    next->sides[side] = buildLists(std::move(records[side]));
+                    if (global_type == VSJoinIndexType::HNSW) {
+                        if (!records[side].empty()) {
+                            next->hnsw_segments[side].push_back(std::make_shared<FrozenHnswSegment>(
+                                std::move(records[side]), hnsw_m, hnsw_ef_construction, false));
+                            Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                        }
+                    } else {
+                        next->sides[side] = buildLists(std::move(records[side]));
+                    }
                     continue;
                 }
+
+                // SEALED or QUANTIZED incremental layout with O(1) whole-segment expiry
                 auto& ranges = next->ranges[side];
+                auto& ivf_segs = next->ivf_segments[side];
+                auto& hnsw_segs = next->hnsw_segments[side];
                 if (previous) {
                     for (const auto& range : previous->ranges[side]) {
                         if (range->max_time >= lower[side]) {
                             ranges.push_back(range);
                         }
                     }
+                    for (const auto& seg : previous->ivf_segments[side]) {
+                        if (seg->max_time >= lower[side]) {
+                            ivf_segs.push_back(seg);
+                        }
+                    }
+                    for (const auto& seg : previous->hnsw_segments[side]) {
+                        if (seg->max_time >= lower[side]) {
+                            hnsw_segs.push_back(seg);
+                        }
+                    }
                 }
-                if (!records[side].empty()) {
-                    ranges.push_back(std::make_shared<FrozenRange>(std::move(records[side]),
-                        layout == VSJoinGlobalLayout::QUANTIZED));
+
+                if (global_type == VSJoinIndexType::BRUTEFORCE) {
+                    if (!records[side].empty()) {
+                        ranges.push_back(std::make_shared<FrozenRange>(std::move(records[side]), use_quant));
+                        Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                    }
+                    continue;
+                }
+
+                // L1 -> L2 LSM Compaction for Global IVF and Global HNSW:
+                // Accumulate small sealed batches in L1 (PDX+NEON exact scan) until total
+                // pending rows >= compact_threshold, then compact into one immutable L2 segment.
+                size_t pending_rows = records[side].size();
+                for (const auto& r : ranges) {
+                    pending_rows += r->entries.size();
+                }
+
+                if (pending_rows >= compact_threshold) {
+                    std::vector<Entry> merged;
+                    merged.reserve(pending_rows);
+                    for (const auto& r : ranges) {
+                        for (const auto& e : r->entries) {
+                            if (e.record->timestamp_ >= lower[side]) {
+                                merged.push_back(e);
+                            }
+                        }
+                    }
+                    for (auto& e : records[side]) {
+                        merged.push_back(std::move(e));
+                    }
+                    ranges.clear();
+                    if (!merged.empty()) {
+                        if (global_type == VSJoinIndexType::IVF) {
+                            ivf_segs.push_back(std::make_shared<FrozenIvfSegment>(
+                                std::move(merged), static_cast<size_t>(lists), use_quant));
+                        } else {
+                            hnsw_segs.push_back(std::make_shared<FrozenHnswSegment>(
+                                std::move(merged), hnsw_m, hnsw_ef_construction, use_quant));
+                        }
+                        Metric::record(Metric::VSGlobalFrozenRanges, 0);
+                    }
+                } else if (!records[side].empty()) {
+                    ranges.push_back(std::make_shared<FrozenRange>(std::move(records[side]), use_quant));
                     Metric::record(Metric::VSGlobalFrozenRanges, 0);
                 }
             }
@@ -614,11 +600,17 @@ struct VSJoinLayeredWindow::Impl {
     const int64_t window;
     const double threshold, alpha;
     const VSJoinIndexType local_type;
+    const VSJoinIndexType global_type;
     std::array<std::unique_ptr<OnlineLocalIVF>, 2> local_ivf;
     std::array<std::unique_ptr<ConcurrentRangeHNSW>, 2> local_hnsw;
     const int lists;
+    const size_t ivf_nprobes;
+    const int hnsw_m;
+    const int hnsw_ef_construction;
+    const int hnsw_ef_search;
     const VSJoinGlobalLayout layout;
     const size_t rebuild_threshold;
+    const size_t compact_threshold;
     const std::chrono::milliseconds interval;
     std::atomic<uint64_t> next_sequence{0}, published_cut{0}, expiry_version{0};
     GenerationEBR global_ebr;
