@@ -220,7 +220,8 @@ struct VSJoinLayeredWindow::Impl {
                                 : std::max<size_t>(512, config.vsjoin_rebuild_threshold)),
           async_l2_compaction(config.vsjoin_rebuild_interval_ms > 0 &&
                               config.vsjoin_global_layout != VSJoinGlobalLayout::REBUILD &&
-                              config.vsjoin_global_index_type != VSJoinIndexType::BRUTEFORCE),
+                              (config.vsjoin_global_index_type != VSJoinIndexType::BRUTEFORCE ||
+                               config.vsjoin_global_layout == VSJoinGlobalLayout::ADAPTIVE)),
           interval(config.vsjoin_rebuild_interval_ms) {
         if (!owners || width < 0 || lists < 1 || !rebuild_threshold) {
             throw std::invalid_argument("invalid VSJoin layered window configuration");
@@ -463,10 +464,57 @@ struct VSJoinLayeredWindow::Impl {
     // Asynchronous L2 Compactor: grabs pending L1 ranges under a microsecond lock,
     // builds immutable FrozenIvfSegment / FrozenHnswSegment completely lock-free
     // (parallel across both sides), then atomically splices into the latest Generation.
+
+    // Cost-Based Adaptive L1/L2 Index Policy (derived from Kunpeng-920 empirical crossover laws):
+    //   Regime 1 (live_global_rows < 2048): Keep L1 PDX-BF (0 compaction overhead, 100% Exact, 267-331K/s).
+    //   Regime 2 (live_global_rows >= 16384 && window_lifetime_ms >= 4 * hnsw_build_ms):
+    //       Upgrade L2 to lock-free CSR FrozenHnswSegment (amortizes graph build on long-lived windows).
+    //   Regime 3 (live_global_rows >= 2048):
+    //       Compact L1 into lock-free FrozenIvfSegment (2-iter NEON k-means + PDX + triangle pruning),
+    //       auto-tuning nlist = clamp(round(sqrt(N)), 16, 64) and nprobes = max(4, nlist/4).
+    enum class AdaptiveChoice { KEEP_L1_PDX, COMPACT_IVF_PDX, COMPACT_HNSW };
+
+    AdaptiveChoice decideAdaptiveL2(size_t live_global_rows, size_t pending_l1_rows) const {
+        if (pending_l1_rows < compact_threshold) {
+            return AdaptiveChoice::KEEP_L1_PDX;
+        }
+        // Small-window exact optimum: stay in L1 PDX+NEON
+        const size_t ivf_window_cutoff = std::max<size_t>(compact_threshold * 2, 2048);
+        if (live_global_rows < ivf_window_cutoff) {
+            return AdaptiveChoice::KEEP_L1_PDX;
+        }
+        // Check build-rate vs window-lifetime asymmetry for HNSW eligibility
+        const double rate_rps = ewma_arrival_rps.load(std::memory_order_relaxed);
+        const double hnsw_ms = ewma_hnsw_build_ms.load(std::memory_order_relaxed);
+        const double est_lifetime_ms = (rate_rps > 1.0)
+            ? (static_cast<double>(live_global_rows) / rate_rps) * 1000.0
+            : 0.0;
+        if (live_global_rows >= 16384 && est_lifetime_ms >= 4.0 * hnsw_ms) {
+            return AdaptiveChoice::COMPACT_HNSW;
+        }
+        return AdaptiveChoice::COMPACT_IVF_PDX;
+    }
+
+    static size_t countLiveGlobalRows(const Generation* gen, size_t side, int64_t lo) {
+        if (!gen) return 0;
+        size_t total = 0;
+        for (const auto& r : gen->ranges[side]) {
+            if (r->max_time >= lo) total += r->entries.size();
+        }
+        for (const auto& s : gen->ivf_segments[side]) {
+            if (s->max_time >= lo) total += s->total_records;
+        }
+        for (const auto& s : gen->hnsw_segments[side]) {
+            if (s->max_time >= lo) total += s->entries.size();
+        }
+        return total;
+    }
+
     bool runAsyncL2CompactionOnce() {
         std::array<std::vector<std::shared_ptr<const FrozenRange>>, 2> to_compact;
         std::array<int64_t, 2> lower{
             lowerBound(watermarks[1].load(), window), lowerBound(watermarks[0].load(), window)};
+        std::array<AdaptiveChoice, 2> side_choice{AdaptiveChoice::KEEP_L1_PDX, AdaptiveChoice::KEEP_L1_PDX};
         bool any = false;
         {
             std::lock_guard build_lock(build_mutex);
@@ -481,7 +529,17 @@ struct VSJoinLayeredWindow::Impl {
                         rows += r->entries.size();
                     }
                 }
-                if (rows >= compact_threshold) {
+                bool should_compact = (rows >= compact_threshold);
+                if (layout == VSJoinGlobalLayout::ADAPTIVE) {
+                    const size_t live_rows = countLiveGlobalRows(cur, side, lower[side]);
+                    side_choice[side] = decideAdaptiveL2(live_rows, rows);
+                    should_compact = (side_choice[side] != AdaptiveChoice::KEEP_L1_PDX);
+                } else {
+                    side_choice[side] = (global_type == VSJoinIndexType::IVF)
+                        ? AdaptiveChoice::COMPACT_IVF_PDX
+                        : AdaptiveChoice::COMPACT_HNSW;
+                }
+                if (should_compact) {
                     size_t taken = 0;
                     for (const auto& r : cur->ranges[side]) {
                         if (r->max_time >= lower[side]) {
@@ -503,7 +561,7 @@ struct VSJoinLayeredWindow::Impl {
         }
 
         // Build L2 segments completely outside build_mutex (side 0 and side 1 in parallel!)
-        const bool use_quant = (layout == VSJoinGlobalLayout::QUANTIZED);
+        const bool use_quant = (layout == VSJoinGlobalLayout::QUANTIZED || layout == VSJoinGlobalLayout::ADAPTIVE);
         std::array<std::shared_ptr<const FrozenIvfSegment>, 2> new_ivf;
         std::array<std::shared_ptr<const FrozenHnswSegment>, 2> new_hnsw;
         {
@@ -519,12 +577,27 @@ struct VSJoinLayeredWindow::Impl {
                     }
                 }
                 if (merged.empty()) return;
-                if (global_type == VSJoinIndexType::IVF) {
-                    new_ivf[side] = std::make_shared<FrozenIvfSegment>(
-                        std::move(merged), static_cast<size_t>(lists), use_quant);
+                const auto t0 = Metric::now();
+                if (side_choice[side] == AdaptiveChoice::COMPACT_IVF_PDX) {
+                    size_t target_k = static_cast<size_t>(lists);
+                    size_t tuned_nprobes = 0;
+                    if (layout == VSJoinGlobalLayout::ADAPTIVE) {
+                        target_k = std::clamp<size_t>(
+                            static_cast<size_t>(std::lround(std::sqrt(static_cast<double>(merged.size())))),
+                            16, 64);
+                        tuned_nprobes = std::max<size_t>(4, target_k / 4);
+                    }
+                    auto seg = std::make_shared<FrozenIvfSegment>(std::move(merged), target_k, use_quant);
+                    if (tuned_nprobes > 0) {
+                        seg->auto_nprobes = tuned_nprobes;
+                    }
+                    new_ivf[side] = std::move(seg);
                 } else {
                     new_hnsw[side] = std::make_shared<FrozenHnswSegment>(
                         std::move(merged), hnsw_m, hnsw_ef_construction, use_quant);
+                    const double elapsed_ms = static_cast<double>(Metric::now() - t0) / 1e6;
+                    const double prev = ewma_hnsw_build_ms.load(std::memory_order_relaxed);
+                    ewma_hnsw_build_ms.store(0.5 * prev + 0.5 * elapsed_ms, std::memory_order_relaxed);
                 }
             };
             if (!to_compact[0].empty() && !to_compact[1].empty()) {
@@ -624,10 +697,18 @@ struct VSJoinLayeredWindow::Impl {
             }
             {
                 Metric::Timer timer(Metric::RebuildBuild);
-                const bool use_quant = (layout == VSJoinGlobalLayout::QUANTIZED);
-                // Always pack L1 FrozenRanges with PDX when Global is IVF/HNSW so uncompacted
-                // L1 batches scan at peak PDX+NEON speed while waiting for async L2 compaction!
+                const bool use_quant = (layout == VSJoinGlobalLayout::QUANTIZED || layout == VSJoinGlobalLayout::ADAPTIVE);
                 const bool pack_l1 = use_quant || (global_type != VSJoinIndexType::BRUTEFORCE);
+                // Update EWMA per-side arrival rate for ADAPTIVE build-rate vs lifetime cost model
+                const uint64_t now_ns = Metric::now();
+                if (last_rate_ns > 0 && now_ns > last_rate_ns && next->cut > last_rate_seq) {
+                    const double dt_s = static_cast<double>(now_ns - last_rate_ns) / 1e9;
+                    const double inst_rps = static_cast<double>(next->cut - last_rate_seq) * 0.5 / std::max(dt_s, 1e-4);
+                    const double prev = ewma_arrival_rps.load(std::memory_order_relaxed);
+                    ewma_arrival_rps.store(prev > 0.0 ? (0.7 * prev + 0.3 * inst_rps) : inst_rps, std::memory_order_relaxed);
+                }
+                last_rate_ns = now_ns;
+                last_rate_seq = next->cut;
                 for (size_t side = 0; side < 2; ++side) {
                     Metric::record(Metric::VSGlobalBuildRecords, 0, records[side].size());
                     if (layout == VSJoinGlobalLayout::REBUILD) {
@@ -664,7 +745,8 @@ struct VSJoinLayeredWindow::Impl {
                         }
                     }
 
-                    if (global_type == VSJoinIndexType::BRUTEFORCE || async_l2_compaction) {
+                    if ((global_type == VSJoinIndexType::BRUTEFORCE && layout != VSJoinGlobalLayout::ADAPTIVE) ||
+                        async_l2_compaction) {
                         // Fast non-blocking L1 seal! Advances published_cut in <0.2ms.
                         if (!records[side].empty()) {
                             ranges.push_back(std::make_shared<FrozenRange>(
@@ -674,7 +756,14 @@ struct VSJoinLayeredWindow::Impl {
                         if (async_l2_compaction) {
                             size_t pending = 0;
                             for (const auto& r : ranges) pending += r->entries.size();
-                            if (pending >= compact_threshold) {
+                            if (layout == VSJoinGlobalLayout::ADAPTIVE) {
+                                size_t live = pending;
+                                for (const auto& s : ivf_segs) live += s->total_records;
+                                for (const auto& s : hnsw_segs) live += s->entries.size();
+                                if (decideAdaptiveL2(live, pending) != AdaptiveChoice::KEEP_L1_PDX) {
+                                    trigger_async_compact = true;
+                                }
+                            } else if (pending >= compact_threshold) {
                                 trigger_async_compact = true;
                             }
                         }
@@ -701,7 +790,7 @@ struct VSJoinLayeredWindow::Impl {
                         }
                         ranges.clear();
                         if (!merged.empty()) {
-                            if (global_type == VSJoinIndexType::IVF) {
+                            if (global_type == VSJoinIndexType::IVF || layout == VSJoinGlobalLayout::ADAPTIVE) {
                                 ivf_segs.push_back(std::make_shared<FrozenIvfSegment>(
                                     std::move(merged), static_cast<size_t>(lists), use_quant));
                             } else {
@@ -789,6 +878,10 @@ struct VSJoinLayeredWindow::Impl {
     std::condition_variable_any wake, compact_wake;
     uint64_t built_expiry = 0;
     uint64_t next_range_id = 0;
+    uint64_t last_rate_ns = 0;
+    uint64_t last_rate_seq = 0;
+    std::atomic<double> ewma_arrival_rps{0.0};
+    std::atomic<double> ewma_hnsw_build_ms{450.0};
     // Destroyed first in reverse declaration order: stop rebuilder & compactor before fields die.
     std::jthread compactor;
     std::jthread rebuilder;

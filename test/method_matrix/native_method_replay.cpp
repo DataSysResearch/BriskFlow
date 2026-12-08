@@ -61,6 +61,7 @@ int main(int argc,char** argv){
   std::string name=layout;
   if(name=="sealed")c.vsjoin_global_layout=VSJoinGlobalLayout::SEALED;
   else if(name=="quantized")c.vsjoin_global_layout=VSJoinGlobalLayout::QUANTIZED;
+  else if(name=="adaptive")c.vsjoin_global_layout=VSJoinGlobalLayout::ADAPTIVE;
   else if(name!="rebuild")throw std::invalid_argument("unknown replay Global layout");
  }
  if(warm_rows<0||warm_rows>=static_cast<int>(n)||watermark_period<0)

@@ -139,6 +139,7 @@ struct FrozenIvfSegment {
     int64_t min_time = kMaxTime;
     int64_t max_time = kMinTime;
     size_t total_records = 0;
+    size_t auto_nprobes = 0;  // Non-zero overrides caller nprobes in ADAPTIVE mode
 
     FrozenIvfSegment(std::vector<Entry> records, size_t target_nlist, bool pack_quantized)
         : use_quantized(pack_quantized), total_records(records.size()) {
@@ -313,7 +314,8 @@ struct FrozenIvfSegment {
             dists[c] = {squaredL2F32Fast(qvec, centroids.data() + c * udim, dim), static_cast<uint32_t>(c)};
         }
 
-        const size_t limit = std::min(k, std::max<size_t>(1, nprobes));
+        const size_t eff_nprobes = auto_nprobes > 0 ? auto_nprobes : nprobes;
+        const size_t limit = std::min(k, std::max<size_t>(1, eff_nprobes));
         if (limit < k) {
             std::partial_sort(dists, dists + limit, dists + k,
                               [](const auto& a, const auto& b) { return a.first < b.first; });

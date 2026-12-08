@@ -70,7 +70,7 @@ enum class ClusteredIndexType {
  * 控制 VSJoin 的 Local/Global 索引类型。
  * 注意：与 index/index.h 中的 IndexType 类似，但为了避免循环依赖独立定义。
  */
-enum class VSJoinGlobalLayout { REBUILD, SEALED, QUANTIZED };
+enum class VSJoinGlobalLayout { REBUILD, SEALED, QUANTIZED, ADAPTIVE };
 
 enum class VSJoinIndexType {
     BRUTEFORCE,  ///< 暴力扫描（Local Index 推荐，轻量级）

@@ -149,6 +149,7 @@ int main() {
     checkBoundaries(VSJoinIndexType::HNSW, VSJoinGlobalLayout::QUANTIZED);
     checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::QUANTIZED, VSJoinIndexType::IVF);
     checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::QUANTIZED, VSJoinIndexType::HNSW);
+    checkBoundaries(VSJoinIndexType::BRUTEFORCE, VSJoinGlobalLayout::ADAPTIVE, VSJoinIndexType::BRUTEFORCE);
 
     // Concurrent publication + L1->L2 compaction checks
     checkConcurrentPublication(VSJoinGlobalLayout::REBUILD, 8, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::IVF);
@@ -162,5 +163,6 @@ int main() {
     checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::HNSW);
     checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::IVF, VSJoinIndexType::IVF);
     checkConcurrentPublication(VSJoinGlobalLayout::QUANTIZED, 1, VSJoinIndexType::HNSW, VSJoinIndexType::HNSW);
+    checkConcurrentPublication(VSJoinGlobalLayout::ADAPTIVE, 1, VSJoinIndexType::BRUTEFORCE, VSJoinIndexType::BRUTEFORCE);
     std::cerr << "VSJoin layered contracts passed\n";
 }
