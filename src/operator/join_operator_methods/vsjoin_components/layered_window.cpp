@@ -205,7 +205,8 @@ private:
 struct VSJoinLayeredWindow::Impl {
     Impl(const JoinStrategyConfig& config, size_t owners, int64_t width)
         : shard_count(owners * 2), shards(std::make_unique<Shard[]>(shard_count)),
-          window(width), threshold(config.similarity_threshold), alpha(config.similarity_alpha),
+          window(width), vector_dim(static_cast<size_t>(std::max(1, config.dimension))),
+          threshold(config.similarity_threshold), alpha(config.similarity_alpha),
           local_type(config.vsjoin_local_index_type),
           global_type(config.vsjoin_global_index_type),
           lists(config.vsjoin_global_index_type == VSJoinIndexType::IVF ? std::max(1, config.ivf_nlist) : 1),
@@ -474,22 +475,34 @@ struct VSJoinLayeredWindow::Impl {
     //       auto-tuning nlist = clamp(round(sqrt(N)), 16, 64) and nprobes = max(4, nlist/4).
     enum class AdaptiveChoice { KEEP_L1_PDX, COMPACT_IVF_PDX, COMPACT_HNSW };
 
+    size_t adaptiveIvfCutoff() const {
+        // Dimension-aware L1 working-set budget (~262K floats = 1 MB Float32 / 256 KB int8 PDX):
+        //   d=128 -> 2048, d=384 -> 682, d=768 -> 384, d=1536 -> 384.
+        return std::clamp<size_t>(262144 / std::max<size_t>(1, vector_dim), 384, 2048);
+    }
+
+    size_t adaptiveCompactMin() const {
+        const size_t cutoff = adaptiveIvfCutoff();
+        return std::min<size_t>(compact_threshold, std::max<size_t>(256, cutoff / 2));
+    }
+
     AdaptiveChoice decideAdaptiveL2(size_t live_global_rows, size_t pending_l1_rows) const {
-        if (pending_l1_rows < compact_threshold) {
+        const size_t min_batch = adaptiveCompactMin();
+        if (pending_l1_rows < min_batch) {
             return AdaptiveChoice::KEEP_L1_PDX;
         }
-        // Small-window exact optimum: stay in L1 PDX+NEON
-        const size_t ivf_window_cutoff = std::max<size_t>(compact_threshold * 2, 2048);
+        // Small working-set exact optimum: stay in L1 PDX+SIMD
+        const size_t ivf_window_cutoff = adaptiveIvfCutoff();
         if (live_global_rows < ivf_window_cutoff) {
             return AdaptiveChoice::KEEP_L1_PDX;
         }
-        // Check build-rate vs window-lifetime asymmetry for HNSW eligibility
+        // Check build-rate vs window-lifetime asymmetry for HNSW eligibility on ultra-large static windows
         const double rate_rps = ewma_arrival_rps.load(std::memory_order_relaxed);
         const double hnsw_ms = ewma_hnsw_build_ms.load(std::memory_order_relaxed);
         const double est_lifetime_ms = (rate_rps > 1.0)
             ? (static_cast<double>(live_global_rows) / rate_rps) * 1000.0
             : 0.0;
-        if (live_global_rows >= 16384 && est_lifetime_ms >= 4.0 * hnsw_ms) {
+        if (live_global_rows >= 65536 && est_lifetime_ms >= 8.0 * hnsw_ms) {
             return AdaptiveChoice::COMPACT_HNSW;
         }
         return AdaptiveChoice::COMPACT_IVF_PDX;
@@ -540,12 +553,15 @@ struct VSJoinLayeredWindow::Impl {
                         : AdaptiveChoice::COMPACT_HNSW;
                 }
                 if (should_compact) {
+                    const size_t target_batch = (layout == VSJoinGlobalLayout::ADAPTIVE)
+                        ? std::max<size_t>(adaptiveCompactMin(), std::min<size_t>(rows, 4096))
+                        : compact_threshold;
                     size_t taken = 0;
                     for (const auto& r : cur->ranges[side]) {
                         if (r->max_time >= lower[side]) {
                             to_compact[side].push_back(r);
                             taken += r->entries.size();
-                            if (taken >= compact_threshold) {
+                            if (taken >= target_batch) {
                                 break;
                             }
                         }
@@ -584,7 +600,7 @@ struct VSJoinLayeredWindow::Impl {
                     if (layout == VSJoinGlobalLayout::ADAPTIVE) {
                         target_k = std::clamp<size_t>(
                             static_cast<size_t>(std::lround(std::sqrt(static_cast<double>(merged.size())))),
-                            16, 64);
+                            16, 128);
                         tuned_nprobes = std::max<size_t>(4, target_k / 4);
                     }
                     auto seg = std::make_shared<FrozenIvfSegment>(std::move(merged), target_k, use_quant);
@@ -855,6 +871,7 @@ struct VSJoinLayeredWindow::Impl {
     const size_t shard_count;
     const std::unique_ptr<Shard[]> shards;
     const int64_t window;
+    const size_t vector_dim;
     const double threshold, alpha;
     const VSJoinIndexType local_type;
     const VSJoinIndexType global_type;
