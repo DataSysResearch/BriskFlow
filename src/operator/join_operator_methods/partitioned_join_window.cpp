@@ -191,13 +191,9 @@ struct PartitionedJoinWindow::Impl {
         std::vector<Entry> sample;
         {
             std::lock_guard blk(b0->mutex);
-            if (use_partition_ivf && b0->ivf) {
-                b0->ivf->snapshot(0, std::numeric_limits<uint64_t>::max(), kMinTime, sample);
-            } else {
-                for (const auto& blk_ptr : b0->blocks) {
-                    for (size_t i = 0; i < blk_ptr->size; ++i) {
-                        sample.push_back(blk_ptr->entries[i]);
-                    }
+            for (const auto& blk_ptr : b0->blocks) {
+                for (size_t i = 0; i < blk_ptr->size; ++i) {
+                    sample.push_back(blk_ptr->entries[i]);
                 }
             }
         }

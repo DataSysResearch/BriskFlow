@@ -101,6 +101,7 @@ void checkConcurrent(JoinAlgorithm alg, int multicast_k, bool skewed, const char
     } else {
         require(res.size() * 100 >= expected.size() * 90);
     }
+    require(window.currentClusterCount(0) >= 2 && window.currentClusterCount(1) >= 2);
     if (alg == JoinAlgorithm::S3J && skewed) {
         require(window.adaptiveSplits(0) + window.adaptiveSplits(1) > 0);
     }
