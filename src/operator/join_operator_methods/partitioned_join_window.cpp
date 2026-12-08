@@ -51,8 +51,9 @@ public:
     class ReadGuard {
     public:
         explicit ReadGuard(LocalEBR& ebr) : ebr_(ebr), slot_(acquireSlot(ebr)) {
-            uint64_t cur = ebr_.global_epoch_.load(std::memory_order_acquire);
+            const uint64_t cur = ebr_.global_epoch_.load(std::memory_order_seq_cst);
             slot_->epoch.store(cur, std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
         }
         ~ReadGuard() {
             slot_->epoch.store(kInactive, std::memory_order_release);
@@ -82,7 +83,7 @@ public:
 
     void retireFn(std::function<void()> fn) {
         std::lock_guard lk(retire_mu_);
-        const uint64_t e = global_epoch_.fetch_add(1, std::memory_order_seq_cst);
+        const uint64_t e = global_epoch_.fetch_add(1, std::memory_order_seq_cst) + 1;
         retired_.push_back({e, std::move(fn)});
         if (retired_.size() >= 32) {
             reclaimLocked();
@@ -128,10 +129,11 @@ private:
     }
 
     void reclaimLocked() {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         uint64_t min_active = global_epoch_.load(std::memory_order_seq_cst);
         for (size_t i = 0; i < kMaxThreads; ++i) {
-            if (table_->slots[i].in_use.load(std::memory_order_acquire)) {
-                const uint64_t e = table_->slots[i].epoch.load(std::memory_order_acquire);
+            if (table_->slots[i].in_use.load(std::memory_order_seq_cst)) {
+                const uint64_t e = table_->slots[i].epoch.load(std::memory_order_seq_cst);
                 if (e < min_active) {
                     min_active = e;
                 }
@@ -240,7 +242,7 @@ struct LFBlockList {
         for (const auto& b : owner_blocks) {
             next_vec->ptrs.push_back(b.get());
         }
-        const LFBlockVec* old_vec = pub.exchange(next_vec, std::memory_order_acq_rel);
+        const LFBlockVec* old_vec = pub.exchange(next_vec, std::memory_order_seq_cst);
         ebr.retire(old_vec);
         return &nb->seqs[0];
     }
@@ -252,6 +254,16 @@ struct LFBlockList {
 
     size_t expireImpl(int64_t lo, LocalEBR& ebr) {
         if (owner_blocks.empty()) return 0;
+        bool any_expired = false;
+        for (const auto& b : owner_blocks) {
+            if (b->max_time.load(std::memory_order_relaxed) < lo) {
+                any_expired = true;
+                break;
+            }
+        }
+        if (!any_expired) {
+            return 0;
+        }
         std::vector<std::shared_ptr<LFBlock>> kept;
         std::vector<std::shared_ptr<LFBlock>> dropped;
         kept.reserve(owner_blocks.size());
@@ -264,16 +276,13 @@ struct LFBlockList {
                 kept.push_back(std::move(b));
             }
         }
-        if (dropped.empty()) {
-            return 0;
-        }
         owner_blocks = std::move(kept);
         auto* next_vec = new LFBlockVec();
         next_vec->ptrs.reserve(owner_blocks.size());
         for (const auto& b : owner_blocks) {
             next_vec->ptrs.push_back(b.get());
         }
-        const LFBlockVec* old_vec = pub.exchange(next_vec, std::memory_order_acq_rel);
+        const LFBlockVec* old_vec = pub.exchange(next_vec, std::memory_order_seq_cst);
         // Retire old snapshot AND dropped block shared_ptrs together under EBR so concurrent readers are 100% safe.
         auto dropped_holder = std::make_shared<std::vector<std::shared_ptr<LFBlock>>>(std::move(dropped));
         ebr.retireFn([old_vec, dropped_holder]() mutable {
