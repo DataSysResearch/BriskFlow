@@ -28,6 +28,7 @@ namespace sageFlow {
   class PerformanceMonitor;
   class VSJoinLayeredWindow;
   class SharedJoinWindow;
+  class PartitionedJoinWindow;
 
   class JoinOperator final : public Operator {
    public:
@@ -304,6 +305,7 @@ namespace sageFlow {
                      const RuntimeContext& context, uint64_t apply_enter_ns);
     std::unique_ptr<VSJoinLayeredWindow> vsjoin_;
     std::unique_ptr<SharedJoinWindow> shared_join_;
+    std::unique_ptr<PartitionedJoinWindow> partitioned_join_;
 
     // GPERFTOOLS profiling support
     std::unique_ptr<PerformanceMonitor> profiler_;

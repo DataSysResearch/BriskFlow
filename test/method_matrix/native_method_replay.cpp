@@ -33,7 +33,7 @@ int main(int argc,char** argv){
  if(!input)throw std::runtime_error("invalid binary dataset");
  std::string method=argv[3];int p=std::stoi(argv[4]);double threshold=std::stod(argv[5]);int64_t window=std::stoll(argv[6]);
  int k=std::stoi(argv[7]);bool cold=std::stoi(argv[8]);int level=std::stoi(argv[9]);int pause_ms=std::stoi(argv[10]);
- JoinStrategyConfig c;c.algorithm=method=="shared_bf"?JoinAlgorithm::BRUTEFORCE:method=="shared_ivf"?JoinAlgorithm::IVF:method=="shared_hnsw"?JoinAlgorithm::HNSW:method=="vsjoin"?JoinAlgorithm::VSJOIN:JoinAlgorithm::CLUSTERED_JOIN;
+ JoinStrategyConfig c;c.algorithm=method=="shared_bf"?JoinAlgorithm::BRUTEFORCE:method=="shared_ivf"?JoinAlgorithm::IVF:method=="shared_hnsw"?JoinAlgorithm::HNSW:method=="vsjoin"?JoinAlgorithm::VSJOIN:method=="s3j"?JoinAlgorithm::S3J:JoinAlgorithm::CLUSTERED_JOIN;
  c.dimension=dim;c.similarity_threshold=threshold;c.similarity_alpha=.1;c.window_size_ms=window;c.step_size_ms=1;c.time_interval_ms=10;
  c.ivf_nlist=16;c.ivf_nprobes=4;c.ivf_rebuild_threshold=2;c.num_partitions=p;c.hdr_projected_dim=std::min<int>(8,dim);
  c.clustered_multicast_k=k;c.clustered_training_samples=32;c.enable_cold_start=cold;
@@ -47,7 +47,7 @@ int main(int argc,char** argv){
  const bool zero_copy_join=setting("BRISKFLOW_REPLAY_ZERO_COPY_JOIN",0)!=0;
  const bool local_collector=setting("BRISKFLOW_REPLAY_LOCAL_COLLECTOR",0)!=0;
  c.use_completed_watermarks=setting("BRISKFLOW_REPLAY_SHARED_REFERENCE",0) &&
-   (method=="shared_bf"||method=="shared_ivf"||method=="shared_hnsw");
+   (method=="shared_bf"||method=="shared_ivf"||method=="shared_hnsw"||method=="cluster_bf"||method=="cluster_ivf"||method=="s3j");
  c.ivf_nlist=setting("BRISKFLOW_REPLAY_IVF_NLIST",c.ivf_nlist);
  c.ivf_nprobes=setting("BRISKFLOW_REPLAY_IVF_NPROBES",c.ivf_nprobes);
  c.hnsw_m=setting("BRISKFLOW_REPLAY_HNSW_M",c.hnsw_m);
@@ -57,6 +57,9 @@ int main(int argc,char** argv){
  c.vsjoin_rebuild_threshold=setting("BRISKFLOW_REPLAY_REBUILD_COUNT",1000);
  c.vsjoin_local_shards=setting("BRISKFLOW_REPLAY_LOCAL_SHARDS",0);
  c.vsjoin_compact_threshold=setting("BRISKFLOW_REPLAY_COMPACT_THRESHOLD",0);
+ c.s3j_num_centroids=setting("BRISKFLOW_REPLAY_S3J_CENTROIDS",c.s3j_num_centroids);
+ if(const char* lt=std::getenv("BRISKFLOW_REPLAY_S3J_LOAD_THRESHOLD"))c.s3j_load_threshold=std::stod(lt);
+ if(int cp=setting("BRISKFLOW_REPLAY_CLUSTER_PARTITIONS",0);cp>0)c.num_partitions=cp;
  if(const char* layout=std::getenv("BRISKFLOW_REPLAY_GLOBAL_LAYOUT")){
   std::string name=layout;
   if(name=="sealed")c.vsjoin_global_layout=VSJoinGlobalLayout::SEALED;

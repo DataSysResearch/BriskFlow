@@ -3,6 +3,7 @@
 #include "execution/collector.h"
 #include "operator/join_operator_methods/vsjoin_components/layered_window.h"
 #include "operator/join_operator_methods/shared_join_window.h"
+#include "operator/join_operator_methods/partitioned_join_window.h"
 #include "operator/join_metrics.h"
 #include "utils/metrics/native_join_breakdown.h"
 
@@ -11,6 +12,8 @@ namespace sageFlow {
 void JoinOperator::advanceJoinWatermarks(int64_t left, int64_t right) {
     if (shared_join_) {
         shared_join_->advanceWatermarks(left, right);
+    } else if (partitioned_join_) {
+        partitioned_join_->advanceWatermarks(left, right);
     } else {
         advanceVSJoinWatermarks(left, right);
     }
@@ -45,7 +48,8 @@ void JoinOperator::applyRecordWindowJoin(Response&& input, int slot, Collector& 
         MetricsTimer query(metrics.candidate_fetch_ns);
         const size_t side = left ? 0 : 1;
         matches = vsjoin_ ? vsjoin_->insertAndProbe(record, side, context.getSubtaskIndex() % vsjoin_->localOwners())
-                          : shared_join_->insertAndProbe(record, side);
+                          : (partitioned_join_ ? partitioned_join_->insertAndProbe(record, side)
+                                               : shared_join_->insertAndProbe(record, side));
     }
     metrics_increment(metrics.window_insert_count);
 

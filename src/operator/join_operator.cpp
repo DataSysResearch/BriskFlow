@@ -15,6 +15,7 @@
 #include "operator/utils/join_config_validator.h"
 #include "operator/join_operator_methods/vsjoin_components/layered_window.h"
 #include "operator/join_operator_methods/shared_join_window.h"
+#include "operator/join_operator_methods/partitioned_join_window.h"
 #include "execution/partitioner_factory.h"
 #include "execution/centroid_partitioner.h"
 #include "utils/monitoring.h"
@@ -558,7 +559,7 @@ void JoinOperator::executeJoinForCandidatesWithLockHeld(
 }
 
 auto JoinOperator::apply(Response&& record, int slot, Collector& collector) -> void {
-    if (vsjoin_ || shared_join_) {
+    if (vsjoin_ || shared_join_ || partitioned_join_) {
         apply(std::move(record), slot, collector, RuntimeContext(0, parallelism_));
         return;
     }
@@ -860,7 +861,7 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
     const uint64_t apply_enter_ns = metrics_timestamp();
     
     if (!record.record_) return;
-    if (vsjoin_ || shared_join_) {
+    if (vsjoin_ || shared_join_ || partitioned_join_) {
         applyRecordWindowJoin(std::move(record), slot, collector, context, apply_enter_ns);
         return;
     }
@@ -1090,6 +1091,18 @@ void JoinOperator::initializeWithStrategyConfig(const RuntimeContext& context) {
         return;
     }
 
+    if (strategy_config_.use_completed_watermarks &&
+        (strategy_config_.algorithm == JoinAlgorithm::CLUSTERED_JOIN || strategy_config_.algorithm == JoinAlgorithm::S3J)) {
+        if (strategy_config_.similarity_mode == SimilarityMode::NORMALIZED) {
+            throw std::invalid_argument("partitioned join with completed watermarks uses exponential L2 similarity");
+        }
+        if (strategy_config_.algorithm == JoinAlgorithm::CLUSTERED_JOIN && strategy_config_.num_partitions <= 0) {
+            strategy_config_.num_partitions = static_cast<int>(context.getParallelism());
+        }
+        partitioned_join_ = std::make_unique<PartitionedJoinWindow>(strategy_config_, join_func_->getWindowSize());
+        return;
+    }
+
     SAGEFLOW_LOG_INFO("JOIN", "Initializing with strategy config: algorithm={} parallelism={}",
                      toString(strategy_config_.algorithm), context.getParallelism());
 
@@ -1283,6 +1296,11 @@ std::unique_ptr<IPartitioner> JoinOperator::getPreferredPartitioner(
     // 根据 Join 配置返回适当的分区器
     
     if (use_strategy_config_) {
+        if (strategy_config_.use_completed_watermarks &&
+            (strategy_config_.algorithm == JoinAlgorithm::CLUSTERED_JOIN ||
+             strategy_config_.algorithm == JoinAlgorithm::S3J)) {
+            return std::make_unique<RoundRobinPartitioner>();
+        }
         switch (strategy_config_.algorithm) {
             case JoinAlgorithm::CLUSTERED_JOIN: {
                 // ClusteredJoin 使用 CentroidPartitioner
