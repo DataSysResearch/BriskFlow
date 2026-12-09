@@ -6,6 +6,7 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 
 #include "test_utils/join_config_loader.h"
 #include "operator/utils/join_strategy_config.h"
