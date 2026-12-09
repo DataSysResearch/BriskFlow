@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 //
 // Created for sageFlow architecture refactoring - Phase 2
 //
@@ -24,6 +25,7 @@ SharedWindowState::getRecords(size_t subtask_index) const {
 
 std::vector<std::shared_ptr<const VectorRecord>> 
 SharedWindowState::getRecordsSnapshot(size_t subtask_index) const {
+  NativeJoinBreakdown::Timer native_StateSnapshot(NativeJoinBreakdown::StateSnapshot);
     // subtask_index 在共享状态中被忽略
     std::shared_lock lock(mutex_);
     std::vector<std::shared_ptr<const VectorRecord>> snapshot;

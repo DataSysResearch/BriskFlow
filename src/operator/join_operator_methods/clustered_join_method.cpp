@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 #include "operator/join_operator_methods/clustered_join_method.h"
 #include "operator/utils/join_method_registry.h"
 
@@ -317,6 +318,7 @@ std::vector<std::unique_ptr<VectorRecord>> ClusteredJoinMethod::executeEagerInde
 double ClusteredJoinMethod::computeSimilarity(
     const std::vector<float>& a, 
     const std::vector<float>& b) const {
+  NativeJoinBreakdown::Timer native_Distance(NativeJoinBreakdown::Distance);
   
   if (a.empty() || b.empty()) {
     SAGEFLOW_LOG_WARN("ClusteredJoin", "Empty vector in similarity computation");

@@ -136,7 +136,9 @@ struct JoinMetrics {
    * @brief Get a copy of latency samples for percentile calculation
    */
   [[nodiscard]] std::vector<uint64_t> getE2ELatencySamples() const {
-    const uint64_t count = e2e_latency_count.load(std::memory_order_relaxed);
+    // Sample publication count is independent of aggregate latency count.
+    // Read after worker quiescence for a consistent completed sample set.
+    const uint64_t count = e2e_latency_sample_index.load(std::memory_order_relaxed);
     if (count == 0) {
       return {};
     }

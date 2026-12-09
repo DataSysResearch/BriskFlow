@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 #include "storage/storage_manager.h"
 
 #include <queue>
@@ -5,6 +6,7 @@
 #include "utils/logger.h"
 
 auto sageFlow::StorageManager::insert(std::unique_ptr<VectorRecord> record) -> void {
+  NativeJoinBreakdown::Timer native_StorageInsert(NativeJoinBreakdown::StorageInsert);
   if (record == nullptr) {
     throw std::runtime_error("StorageManager::insert: Attempt to insert a null record.");
   }
@@ -35,6 +37,7 @@ auto sageFlow::StorageManager::insert(std::unique_ptr<VectorRecord> record) -> v
 // }
 
 auto sageFlow::StorageManager::erase(const uint64_t vector_id) -> bool {
+  NativeJoinBreakdown::Timer native_StorageErase(NativeJoinBreakdown::StorageErase);
   std::unique_lock<std::shared_mutex> lock(map_mutex_);
   const auto it = map_.find(vector_id);
   if (it == map_.end()) {
@@ -55,6 +58,7 @@ auto sageFlow::StorageManager::erase(const uint64_t vector_id) -> bool {
 }
 
 auto sageFlow::StorageManager::getVectorByUid(const uint64_t vector_id) -> std::shared_ptr<const VectorRecord> {
+  NativeJoinBreakdown::Timer native_StorageLookup(NativeJoinBreakdown::StorageLookup);
   std::shared_lock<std::shared_mutex> lock(map_mutex_);
   const auto it = map_.find(vector_id);
   if (it == map_.end()) {
@@ -75,6 +79,7 @@ auto sageFlow::StorageManager::getVectorByUid(const uint64_t vector_id) -> std::
 
 auto sageFlow::StorageManager::getVectorsByUids(const std::vector<uint64_t>& vector_ids)
     -> std::vector<std::shared_ptr<const VectorRecord>> {
+  NativeJoinBreakdown::Timer native_StorageLookup(NativeJoinBreakdown::StorageLookup);
   std::vector<std::shared_ptr<const VectorRecord>> records;
   records.reserve(vector_ids.size());
   std::shared_lock<std::shared_mutex> lock(map_mutex_);

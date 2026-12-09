@@ -375,7 +375,7 @@ TEST_F(JoinConfigValidatorTest, VSJoinV2_InvalidRebuildInterval) {
     valid_config_.partition_strategy = PartitionStrategy::LSH;
     valid_config_.window_state_type = WindowStateType::PARTITIONED;
     valid_config_.index_strategy = IndexStrategy::PARTITIONED;
-    valid_config_.vsjoin_rebuild_interval_ms = 500;  // 无效：< 1000
+    valid_config_.vsjoin_rebuild_interval_ms = -1;  // 无效：< 0 (0 enables manual rebuilds)
 
     auto result = JoinConfigValidator::validate(valid_config_);
 
@@ -408,20 +408,12 @@ TEST_F(JoinConfigValidatorTest, VSJoinV2_InvalidGlobalIndexType) {
     valid_config_.partition_strategy = PartitionStrategy::LSH;
     valid_config_.window_state_type = WindowStateType::PARTITIONED;
     valid_config_.index_strategy = IndexStrategy::PARTITIONED;
-    valid_config_.vsjoin_global_index_type = VSJoinIndexType::BRUTEFORCE;  // 无效
+    // Stage 4a/4b: Global BruteForce is supported alongside IVF/HNSW for SEALED/PDX/ADAPTIVE layouts.
+    valid_config_.vsjoin_global_index_type = VSJoinIndexType::BRUTEFORCE;
 
     auto result = JoinConfigValidator::validate(valid_config_);
 
-    EXPECT_FALSE(result.valid);
-    // 验证错误信息包含 global_index_type
-    bool found = false;
-    for (const auto& err : result.errors) {
-        if (err.find("global_index_type") != std::string::npos) {
-            found = true;
-            break;
-        }
-    }
-    EXPECT_TRUE(found);
+    EXPECT_TRUE(result.valid);
 }
 
 TEST_F(JoinConfigValidatorTest, VSJoinV2_NonBruteforceLocalIndexWarning) {
@@ -623,17 +615,12 @@ TEST_F(JoinConfigValidatorTest, DependencyWarningVSJoin) {
 
     auto result = JoinConfigValidator::validate(valid_config_);
 
-    // VSJoin 应该有组件依赖警告
-    EXPECT_TRUE(result.hasWarnings());
-    bool found = false;
+    // Lock-free VSJoin no longer depends on legacy PartitionCoordinator/AsyncCandidateGenerator warnings.
+    EXPECT_TRUE(result.valid);
     for (const auto& w : result.warnings) {
-        if (w.find("PartitionCoordinator") != std::string::npos ||
-            w.find("AsyncCandidateGenerator") != std::string::npos) {
-            found = true;
-            break;
-        }
+        EXPECT_EQ(w.find("PartitionCoordinator"), std::string::npos);
+        EXPECT_EQ(w.find("AsyncCandidateGenerator"), std::string::npos);
     }
-    EXPECT_TRUE(found);
 }
 
 // ============================================================

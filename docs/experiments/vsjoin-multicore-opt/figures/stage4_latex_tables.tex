@@ -1,0 +1,45 @@
+% Auto-generated LaTeX booktabs tables from verified Stage 4c JSON results (Kunpeng-920 ARM64)
+% All 155 runs verified against Float64 NumPy Exact Oracle: Precision = 100.00%, Duplicates = 0.
+
+\begin{table*}[t]
+\centering
+\caption{Large-Window Steady-State Performance on SIFT-25K ($W=12\text{K}$/side, 24K active vectors, $\tau=0.96$, 105,796 exact matches).}
+\label{tab:sift25k-large}
+\begin{tabular}{lrrrrrrrr}
+\toprule
+Method & \multicolumn{3}{c}{$P=16$} & \multicolumn{3}{c}{$P=32$} & Recall (\%) & Ins+Snap (ms, $P=32$) \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+ & Time (ms) & Tput (K/s) & p99 (ms) & Time (ms) & Tput (K/s) & p99 (ms) & & \\
+\midrule
+Shared-BF & 8045.4 & 6.2 & 224.87 & 4804.9 & 10.4 & 124.92 & 100.00 & 30487.3 \\
+Shared-HNSW & 2129.3 & 23.5 & 50.39 & 1264.4 & 39.5 & 27.91 & 99.40 & 22992.4 \\
+Shared-IVF & 1506.3 & 33.2 & 39.26 & 1252.0 & 39.9 & 29.74 & 99.16 & 14661.8 \\
+VS-BF+PDX & 937.1 & 53.4 & 23.50 & 593.7 & 84.2 & 13.26 & 100.00 & 733.5 \\
+VS-BF+HNSW & 948.1 & 52.7 & 23.57 & 597.2 & 83.7 & 13.78 & 100.00 & 870.5 \\
+\textbf{VS-BF+IVF-Q} & \textbf{462.4} & \textbf{108.1} & \textbf{9.43} & \textbf{332.3} & \textbf{150.5} & \textbf{5.72} & \textbf{99.96} & \textbf{631.3} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Orthogonal $\text{Local} \times \text{Global}$ Matrix Across Tail Sealing Thresholds $T_{\text{local}}$ (SIFT-12K, $W=6\text{K}$/side, $\tau=0.96$, $P=16$).}
+\label{tab:orthogonal-local-global}
+\begin{tabular}{llrrrrrrrrr}
+\toprule
+Local & Global & \multicolumn{3}{c}{$T_{\text{local}}=128$} & \multicolumn{3}{c}{$T_{\text{local}}=1024$} & \multicolumn{3}{c}{$T_{\text{local}}=3072$} \\
+\cmidrule(lr){3-5}\cmidrule(lr){6-8}\cmidrule(lr){9-11}
+ & & Tput (K/s) & p99 (ms) & R (\%) & Tput (K/s) & p99 (ms) & R (\%) & Tput (K/s) & p99 (ms) & R (\%) \\
+\midrule
+BF & BF & 103.0 & 10.78 & 100.00 & 96.8 & 11.20 & 100.00 & 98.1 & 11.07 & 100.00 \\
+\textbf{BF} & \textbf{IVF} & \textbf{165.8} & 5.71 & 100.00 & \textbf{134.7} & 6.92 & 100.00 & \textbf{124.1} & 7.82 & 100.00 \\
+BF & HNSW & 100.7 & 11.46 & 100.00 & 94.0 & 11.22 & 100.00 & 97.2 & 10.96 & 100.00 \\
+IVF & BF & 98.1 & 11.59 & 99.99 & 97.2 & 11.47 & 99.99 & 96.9 & 11.51 & 99.97 \\
+IVF & IVF & 148.9 & 6.53 & 99.98 & 112.9 & 6.73 & 99.95 & 113.7 & 10.28 & 99.99 \\
+IVF & HNSW & 96.8 & 11.67 & 100.00 & 98.4 & 11.38 & 99.99 & 97.1 & 11.17 & 100.00 \\
+HNSW & BF & 18.7 & 64.72 & 99.91 & 19.4 & 64.20 & 99.89 & 20.5 & 57.88 & 99.88 \\
+HNSW & IVF & 21.2 & 56.52 & 99.92 & 22.4 & 53.54 & 99.86 & 22.8 & 51.38 & 99.88 \\
+HNSW & HNSW & 19.0 & 65.45 & 99.89 & 17.4 & 67.70 & 99.86 & 20.3 & 59.26 & 99.91 \\
+\bottomrule
+\end{tabular}
+\end{table*}

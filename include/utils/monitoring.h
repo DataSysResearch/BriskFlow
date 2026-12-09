@@ -46,7 +46,7 @@ class PerformanceMonitor {
 
  private:
   std::string profile_output_file_;
-  std::chrono::time_point<std::chrono::high_resolution_clock> start_time_;
+  std::chrono::time_point<std::chrono::steady_clock> start_time_;
   bool profiling_;
 };
 
@@ -72,7 +72,7 @@ class PerformanceMonitor {
  */
 class ScopedTimerAtomic {
  public:
-  using Clock = std::chrono::high_resolution_clock;
+  using Clock = std::chrono::steady_clock;
   
   explicit ScopedTimerAtomic(std::atomic<uint64_t>& slot) 
     : slot_(slot), start_(Clock::now()) {}
@@ -110,12 +110,12 @@ class ScopedAccumulateAtomic {
   
   /**
    * @brief Get current timestamp in nanoseconds
-   * @return Current time since epoch in nanoseconds
+   * @return Monotonic clock timestamp in nanoseconds (not wall-clock epoch)
    */
   static uint64_t now_ns() {
     return static_cast<uint64_t>(
       std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::high_resolution_clock::now().time_since_epoch()
+        std::chrono::steady_clock::now().time_since_epoch()
       ).count()
     );
   }
@@ -218,7 +218,7 @@ inline void metrics_increment(std::atomic<uint64_t>& counter, uint64_t value = 1
 class MetricsTimer {
  public:
 #ifdef SAGEFLOW_ENABLE_METRICS
-  using Clock = std::chrono::high_resolution_clock;
+  using Clock = std::chrono::steady_clock;
   
   explicit MetricsTimer(std::atomic<uint64_t>& slot) 
     : slot_(slot), start_(Clock::now()), accumulated_(0), paused_(false), stopped_(false) {}

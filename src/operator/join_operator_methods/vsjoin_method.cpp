@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 #include "operator/join_operator_methods/vsjoin_method.h"
 #include "utils/logger.h"
 
@@ -57,6 +58,7 @@ std::vector<std::unique_ptr<VectorRecord>> VSJoinMethod::ExecuteEager(
 std::vector<uint64_t> VSJoinMethod::queryLocalIndex(const VectorRecord& query,
                                                     int query_slot,
                                                     size_t subtask_index) {
+  NativeJoinBreakdown::Timer native_LocalQuery(NativeJoinBreakdown::LocalQuery);
     if (!concurrency_manager_) return {};
 
     const auto& local_ids = (query_slot == 0) ? local_right_ids_ : local_left_ids_;
@@ -76,6 +78,7 @@ std::vector<uint64_t> VSJoinMethod::queryLocalIndex(const VectorRecord& query,
 }
 
 std::vector<uint64_t> VSJoinMethod::queryGlobalIndex(const VectorRecord& query, int target_index_id) {
+  NativeJoinBreakdown::Timer native_GlobalQuery(NativeJoinBreakdown::GlobalQuery);
     if (target_index_id < 0 || !concurrency_manager_) {
         return {};
     }
@@ -91,6 +94,7 @@ std::vector<uint64_t> VSJoinMethod::queryGlobalIndex(const VectorRecord& query, 
 
 std::vector<std::unique_ptr<VectorRecord>> VSJoinMethod::resolveUidsToRecords(
     const std::vector<uint64_t>& uids, WindowState* state, size_t subtask_index) {
+  NativeJoinBreakdown::Timer native_UidResolve(NativeJoinBreakdown::UidResolve);
     if (!state) return {};
 
     auto snapshot = state->getRecordsSnapshot(subtask_index);

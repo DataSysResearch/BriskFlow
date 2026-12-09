@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 #include "compute_engine/compute_engine.h"
 #include <iostream>
 
@@ -27,6 +28,7 @@ auto sageFlow::ComputeEngine::EuclideanDistanceImpl(const VectorData& vec1, cons
 }
 
 auto sageFlow::ComputeEngine::EuclideanDistance(const VectorData& vec1, const VectorData& vec2) -> double {
+  NativeJoinBreakdown::Timer native_Distance(NativeJoinBreakdown::Distance);
   if (vec1.dim_ != vec2.dim_) {
     throw std::invalid_argument("Vectors must be of the same size");
   }

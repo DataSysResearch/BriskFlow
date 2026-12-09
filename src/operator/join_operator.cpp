@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 /*
  * JoinOperator 实现
  * 所有方法均使用 Eager 模式：每条记录到达时立即执行查询
@@ -12,12 +13,12 @@
 #include "operator/join_metrics.h"
 #include "operator/utils/join_strategy_factory.h"
 #include "operator/utils/join_config_validator.h"
-#include "operator/join_operator_methods/vsjoin_method.h"
+#include "operator/join_operator_methods/vsjoin_components/layered_window.h"
+#include "operator/join_operator_methods/shared_join_window.h"
+#include "operator/join_operator_methods/partitioned_join_window.h"
 #include "execution/partitioner_factory.h"
 #include "execution/centroid_partitioner.h"
 #include "utils/monitoring.h"
-#include "operator/join_operator_methods/vsjoin_components/partition_assignment.h"
-#include "operator/join_operator_methods/vsjoin_components/load_monitor.h"
 
 #include <algorithm>
 #include <cassert>
@@ -39,136 +40,6 @@
 #include "spdlog/fmt/bundled/chrono.h"
 
 namespace sageFlow {
-
-void JoinOperator::startGlobalIndexRebuilder() {
-    std::call_once(rebuild_thread_started_, [this]() {
-        rebuild_running_.store(true, std::memory_order_release);
-        rebuild_interval_ms_.store(strategy_config_.vsjoin_rebuild_interval_ms, std::memory_order_release);
-
-        rebuild_thread_ = std::make_unique<std::thread>(&JoinOperator::globalIndexRebuildLoop, this);
-
-        SAGEFLOW_LOG_INFO("VSJOIN_REBUILDER",
-            "Background rebuild thread started (interval={}ms, parallelism={})",
-            rebuild_interval_ms_.load(), parallelism_);
-    });
-}
-
-void JoinOperator::stopGlobalIndexRebuilder() {
-    if (rebuild_running_.exchange(false)) {
-        if (rebuild_thread_ && rebuild_thread_->joinable()) {
-            rebuild_thread_->join();
-        }
-        SAGEFLOW_LOG_INFO("VSJOIN_REBUILDER", "Background rebuild thread stopped");
-    }
-}
-
-void JoinOperator::globalIndexRebuildLoop() {
-    while (rebuild_running_.load(std::memory_order_acquire)) {
-        const int64_t interval_ms = rebuild_interval_ms_.load(std::memory_order_relaxed);
-        std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
-
-        if (!rebuild_running_.load(std::memory_order_acquire)) {
-            break;
-        }
-
-        if (!left_state_ || !right_state_) {
-            SAGEFLOW_LOG_WARN("VSJOIN_REBUILD", "WindowState not ready, skip rebuild");
-            continue;
-        }
-
-        // 保持快照的所有权直到 rebuild 完成，避免悬空指针
-        std::vector<std::vector<std::shared_ptr<const VectorRecord>>> left_snapshots;
-        std::vector<std::vector<std::shared_ptr<const VectorRecord>>> right_snapshots;
-        left_snapshots.reserve(parallelism_);
-        right_snapshots.reserve(parallelism_);
-
-        std::unordered_set<uint64_t> seen_left_uids;
-        std::unordered_set<uint64_t> seen_right_uids;
-        std::vector<const VectorRecord*> unique_left_records;
-        std::vector<const VectorRecord*> unique_right_records;
-
-        for (size_t p = 0; p < parallelism_; ++p) {
-            left_snapshots.push_back(left_state_->getRecordsSnapshot(p));
-            right_snapshots.push_back(right_state_->getRecordsSnapshot(p));
-
-            for (const auto& r : left_snapshots.back()) {
-                if (r && seen_left_uids.insert(r->uid_).second) {
-                    unique_left_records.push_back(r.get());
-                }
-            }
-            for (const auto& r : right_snapshots.back()) {
-                if (r && seen_right_uids.insert(r->uid_).second) {
-                    unique_right_records.push_back(r.get());
-                }
-            }
-        }
-
-        const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-        const int64_t window_lower = logicalWindowLowerBound(now_ms);
-
-        std::vector<const VectorRecord*> valid_left_records;
-        std::vector<const VectorRecord*> valid_right_records;
-        valid_left_records.reserve(unique_left_records.size());
-        valid_right_records.reserve(unique_right_records.size());
-
-        for (const auto* r : unique_left_records) {
-            if (r && r->timestamp_ >= window_lower) {
-                valid_left_records.push_back(r);
-            }
-        }
-        for (const auto* r : unique_right_records) {
-            if (r && r->timestamp_ >= window_lower) {
-                valid_right_records.push_back(r);
-            }
-        }
-
-        // ====== 3. 构建新的 Global Index（离线）并原子切换 ======
-        if (concurrency_manager_ && vsjoin_global_left_id_ >= 0 && vsjoin_global_right_id_ >= 0) {
-            IVFParameters global_ivf_params;
-            global_ivf_params.nlist = strategy_config_.ivf_nlist;
-            global_ivf_params.nprobes = strategy_config_.ivf_nprobes;
-            global_ivf_params.rebuild_threshold = strategy_config_.ivf_rebuild_threshold;
-
-            const int new_left_id = concurrency_manager_->build_index_from_records(
-                "vsjoin_global_left_rebuilt",
-                IndexType::IVF,
-                join_func_ ? join_func_->getDim() : strategy_config_.dimension,
-                global_ivf_params,
-                valid_left_records);
-
-            const int new_right_id = concurrency_manager_->build_index_from_records(
-                "vsjoin_global_right_rebuilt",
-                IndexType::IVF,
-                join_func_ ? join_func_->getDim() : strategy_config_.dimension,
-                global_ivf_params,
-                valid_right_records);
-
-            bool left_swapped = false;
-            bool right_swapped = false;
-            if (new_left_id >= 0) {
-                left_swapped = concurrency_manager_->replace_index_by_id(vsjoin_global_left_id_, new_left_id);
-            }
-            if (new_right_id >= 0) {
-                right_swapped = concurrency_manager_->replace_index_by_id(vsjoin_global_right_id_, new_right_id);
-            }
-
-            SAGEFLOW_LOG_INFO(
-                "VSJOIN_REBUILD",
-                "Global index rebuilt: {} unique left ({} valid), {} unique right ({} valid), swapped(L={}, R={})",
-                unique_left_records.size(), valid_left_records.size(),
-                unique_right_records.size(), valid_right_records.size(),
-                left_swapped ? 1 : 0,
-                right_swapped ? 1 : 0);
-        } else {
-            SAGEFLOW_LOG_INFO(
-                "VSJOIN_REBUILD",
-                "Global index rebuild tick: {} unique left ({} valid), {} unique right ({} valid) (skip swap: cm/global_id not ready)",
-                unique_left_records.size(), valid_left_records.size(),
-                unique_right_records.size(), valid_right_records.size());
-        }
-    }
-}
 
 bool JoinOperator::createIndexPair(IndexType type, const std::string& prefix) {
     if (!concurrency_manager_) return false;
@@ -313,7 +184,7 @@ JoinOperator::JoinOperator(std::unique_ptr<Function> &join_func,
 }
 
 JoinOperator::~JoinOperator() {
-    stopGlobalIndexRebuilder();
+    vsjoin_.reset();
 
     static std::atomic<int> destructor_count{0};
     if (destructor_count.fetch_add(1) == 0) {
@@ -362,17 +233,9 @@ void JoinOperator::open(const RuntimeContext& context) {
     // E-01: 如果使用策略配置模式，通过 JoinStrategyFactory 初始化组件
     if (use_strategy_config_) {
         initializeWithStrategyConfig(context);
-        if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-            startGlobalIndexRebuilder();
-        }
         return;
     }
-  
-    // VSJoin 特殊处理：启动后台重建线程
-    if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-        startGlobalIndexRebuilder();
-    }
-  
+
     // 根据配置创建窗口状态
     if (use_shared_state_) {
         left_state_ = std::make_unique<SharedWindowState>();
@@ -480,12 +343,14 @@ auto JoinOperator::updateSideThreadSafe(
     // 窗口插入阶段（仅插入）
     {
         MetricsTimer t_window_ins(JoinMetrics::instance().window_insert_ns);
+        NativeJoinBreakdown::Timer native_window(NativeJoinBreakdown::WindowInsert);
         records.emplace_back(std::move(data_ptr));
     }
     metrics_increment(JoinMetrics::instance().window_insert_count);
 
     if (use_index_ && concurrency_manager_ && data_for_index_insert && index_id_for_cc != -1) {
         MetricsTimer t_idx(JoinMetrics::instance().index_insert_ns);
+        NativeJoinBreakdown::Timer native_index(NativeJoinBreakdown::IndexInsert);
         // lock.unlock();
         concurrency_manager_->insert(index_id_for_cc, std::move(data_for_index_insert));
         // lock.lock();
@@ -668,6 +533,7 @@ void JoinOperator::executeJoinForCandidatesWithLockHeld(
             Response rhs{ResponseType::Record, std::move(right_copy)};
             {
                 MetricsTimer t_joinF(JoinMetrics::instance().join_function_ns);
+            NativeJoinBreakdown::Timer native_function(NativeJoinBreakdown::JoinFunction);
                 metrics_increment(JoinMetrics::instance().join_function_count);
                 try {
                     auto res = join_func_->Execute(lhs, rhs);
@@ -693,6 +559,10 @@ void JoinOperator::executeJoinForCandidatesWithLockHeld(
 }
 
 auto JoinOperator::apply(Response&& record, int slot, Collector& collector) -> void {
+    if (vsjoin_ || shared_join_ || partitioned_join_) {
+        apply(std::move(record), slot, collector, RuntimeContext(0, parallelism_));
+        return;
+    }
     // 统计 apply 处理总耗时（一次调用一次计数）
     metrics_increment(JoinMetrics::instance().apply_processing_count);
     MetricsTimer t_apply(JoinMetrics::instance().apply_processing_ns);
@@ -741,6 +611,7 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector) -> v
     
     {
         MetricsTimer t_emit(JoinMetrics::instance().emit_ns);
+        NativeJoinBreakdown::Timer native_emit(NativeJoinBreakdown::Emit);
         for (auto &p : local_return_pool) {
             Response out{ResponseType::Record, std::move(p.second)};
             collector.collect(std::make_unique<Response>(std::move(out)), p.first);
@@ -758,6 +629,7 @@ std::vector<std::unique_ptr<VectorRecord>> JoinOperator::getCandidatesFromState(
     const VectorRecord* data_ptr,
     WindowState* state,
     size_t subtask_index) {
+  NativeJoinBreakdown::Timer native_CandidateFetch(NativeJoinBreakdown::CandidateFetch);
     
     MetricsTimer t_fetch(JoinMetrics::instance().candidate_fetch_ns);
     metrics_increment(JoinMetrics::instance().candidate_fetch_count);
@@ -802,6 +674,7 @@ auto JoinOperator::updateSideWithState(
     // 添加记录到窗口状态
     {
         MetricsTimer t_window_ins(JoinMetrics::instance().window_insert_ns);
+        NativeJoinBreakdown::Timer native_window(NativeJoinBreakdown::WindowInsert);
         state->addRecord(std::move(data_ptr), subtask_index);
     }
     metrics_increment(JoinMetrics::instance().window_insert_count);
@@ -809,25 +682,9 @@ auto JoinOperator::updateSideWithState(
     // 插入索引
     if (use_index_ && concurrency_manager_ && data_for_index_insert && index_id_for_cc != -1) {
         MetricsTimer t_idx(JoinMetrics::instance().index_insert_ns);
+        NativeJoinBreakdown::Timer native_index(NativeJoinBreakdown::IndexInsert);
 
-        // VSJoin 特殊处理：只插入到本分区的 Local Index
-        if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-            const auto& local_ids = (slot == left_slot_id_)
-                ? vsjoin_local_left_ids_
-                : vsjoin_local_right_ids_;
-
-            int local_index_id = (subtask_index < local_ids.size())
-                ? local_ids[subtask_index]
-                : -1;
-
-            if (local_index_id >= 0) {
-                concurrency_manager_->insert(local_index_id, std::move(data_for_index_insert));
-            }
-
-            SAGEFLOW_LOG_DEBUG("VSJOIN", "subtask_{} inserted to local_id={}", subtask_index, local_index_id);
-        } else {
-            concurrency_manager_->insert(index_id_for_cc, std::move(data_for_index_insert));
-        }
+        concurrency_manager_->insert(index_id_for_cc, std::move(data_for_index_insert));
 
         metrics_increment(JoinMetrics::instance().index_op_count);
     }
@@ -886,6 +743,7 @@ auto JoinOperator::updateSideWithState(
     {
         size_t before_size = state->size(subtask_index);
         MetricsTimer t_window_evict(JoinMetrics::instance().expire_ns);
+        NativeJoinBreakdown::Timer native_expire(NativeJoinBreakdown::WindowExpire);
         state->evictExpired(safe_evict_ts, join_func_->getWindowSize(), subtask_index);
         size_t after_size = state->size(subtask_index);
         if (before_size > after_size) {
@@ -903,6 +761,7 @@ auto JoinOperator::updateSideWithState(
             
             // 批量从 Index/Storage 中删除
             for (uint64_t uid : expired_uids) {
+                NativeJoinBreakdown::Timer native_delete(NativeJoinBreakdown::IndexErase);
                 concurrency_manager_->erase(index_id_for_cc, uid);
                 metrics_increment(JoinMetrics::instance().index_op_count);
             }
@@ -931,9 +790,12 @@ void JoinOperator::executeJoinWithState(
     int slot,
     size_t subtask_index,
     std::vector<std::pair<int, std::unique_ptr<VectorRecord>>>& local_return_pool) {
+  NativeJoinBreakdown::Timer native_FilterCopy(NativeJoinBreakdown::FilterCopy);
     
     // 获取候选项（已通过索引相似度过滤）- 内部有 candidate_fetch_ns 计时
+    native_FilterCopy.pause();
     auto candidates = getCandidatesFromState(data_ptr, opposite_state, subtask_index);
+    native_FilterCopy.resume();
     
     // 从这里开始计时 similarity_ns（不包括候选项获取时间）
     MetricsTimer t_similarity(JoinMetrics::instance().similarity_ns);
@@ -969,11 +831,15 @@ void JoinOperator::executeJoinWithState(
         try {
             // 暂停 similarity_ns 计时，避免与 join_function_ns 重复计算
             t_similarity.pause();
+            native_FilterCopy.pause();
             MetricsTimer t_joinF(JoinMetrics::instance().join_function_ns);
+            NativeJoinBreakdown::Timer native_function(NativeJoinBreakdown::JoinFunction);
             metrics_increment(JoinMetrics::instance().join_function_count);
             auto res = join_func_->Execute(lhs, rhs);
+            native_function.pause();
             t_joinF.stop();
             t_similarity.resume();
+            native_FilterCopy.resume();
             if (res.record_) {
                 local_return_pool.emplace_back(left_slot_id_, std::move(res.record_));
             }
@@ -988,88 +854,22 @@ void JoinOperator::executeJoinWithState(
 
 auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
                         const RuntimeContext& context) -> void {
+  NativeJoinBreakdown::Timer native_Apply(NativeJoinBreakdown::Apply);
     // 统计 apply 处理总耗时
     metrics_increment(JoinMetrics::instance().apply_processing_count);
     MetricsTimer t_apply(JoinMetrics::instance().apply_processing_ns);
     const uint64_t apply_enter_ns = metrics_timestamp();
     
     if (!record.record_) return;
+    if (vsjoin_ || shared_join_ || partitioned_join_) {
+        applyRecordWindowJoin(std::move(record), slot, collector, context, apply_enter_ns);
+        return;
+    }
     
     size_t subtask_index = context.getSubtaskIndex();
     std::unique_ptr<VectorRecord> data_ptr = std::make_unique<VectorRecord>(*record.record_);
     int64_t now_time_stamp = data_ptr->timestamp_;
 
-    // VSJoin debug per-subtask counters (env SAGEFLOW_VSJOIN_DEBUG_SUBTASK=1)
-    const bool vsjoin_debug_subtask = []() {
-        if (const char* v = std::getenv("SAGEFLOW_VSJOIN_DEBUG_SUBTASK")) {
-            return std::string(v) == "1";
-        }
-        return false;
-    }();
-
-    // Bucket stats by runtime parallelism to avoid mixing p=8 and p=32 in the same maps.
-    struct VSJoinSubtaskStatsBucket {
-        std::unordered_map<size_t, uint64_t> in_left;
-        std::unordered_map<size_t, uint64_t> in_right;
-        std::atomic<uint64_t> events{0};
-    };
-    static std::mutex vsjoin_subtask_mu;
-    static std::unordered_map<size_t, VSJoinSubtaskStatsBucket> vsjoin_subtask_buckets;
-
-    if (vsjoin_debug_subtask && strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-        const size_t P_runtime = static_cast<size_t>(context.getParallelism());
-        {
-            std::lock_guard<std::mutex> lk(vsjoin_subtask_mu);
-            auto& bucket = vsjoin_subtask_buckets[P_runtime];
-            if (slot == left_slot_id_) {
-                bucket.in_left[subtask_index] += 1;
-            } else {
-                bucket.in_right[subtask_index] += 1;
-            }
-        }
-
-        uint64_t n = 0;
-        {
-            std::lock_guard<std::mutex> lk(vsjoin_subtask_mu);
-            n = vsjoin_subtask_buckets[P_runtime].events.fetch_add(1, std::memory_order_relaxed) + 1;
-        }
-
-        if (n == 1 || (n % 50000 == 0)) {
-            size_t active = 0;
-            uint64_t totalL = 0, totalR = 0;
-            uint64_t minTot = std::numeric_limits<uint64_t>::max();
-            uint64_t maxTot = 0;
-            {
-                std::lock_guard<std::mutex> lk(vsjoin_subtask_mu);
-                auto it = vsjoin_subtask_buckets.find(P_runtime);
-                if (it != vsjoin_subtask_buckets.end()) {
-                    auto& bucket = it->second;
-                    std::unordered_set<size_t> keys;
-                    keys.reserve(bucket.in_left.size() + bucket.in_right.size());
-                    for (const auto& kv : bucket.in_left) keys.insert(kv.first);
-                    for (const auto& kv : bucket.in_right) keys.insert(kv.first);
-                    active = keys.size();
-                    for (size_t k : keys) {
-                        uint64_t l = 0, r = 0;
-                        auto itL = bucket.in_left.find(k);
-                        if (itL != bucket.in_left.end()) l = itL->second;
-                        auto itR = bucket.in_right.find(k);
-                        if (itR != bucket.in_right.end()) r = itR->second;
-                        uint64_t tot = l + r;
-                        totalL += l;
-                        totalR += r;
-                        minTot = std::min(minTot, tot);
-                        maxTot = std::max(maxTot, tot);
-                    }
-                }
-            }
-            if (minTot == std::numeric_limits<uint64_t>::max()) minTot = 0;
-            SAGEFLOW_LOG_INFO("VSJOIN_SUBTASK",
-                              "p={} events={} active_subtasks={} total_in(L={},R={}) min_total_per_subtask={} max_total_per_subtask={}",
-                              P_runtime, n, active, totalL, totalR, minTot, maxTot);
-        }
-    }
-    
     SAGEFLOW_LOG_DEBUG("JOIN_APPLY", "Apply (with context) called slot={} uid={} ts={} subtask={}/{}", 
                       slot, data_ptr->uid_, now_time_stamp, 
                       subtask_index, context.getParallelism());
@@ -1087,16 +887,8 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
     WindowState* opposite_state = (slot == left_slot_id_) 
         ? right_state_.get() : left_state_.get();
     
-    // 计算索引 ID（VSJoin 使用 vsjoin_global_* 而非 left_/right_index_id_）
-    int index_id;
-    if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-        // VSJoin 使用专用的 global 索引 ID
-        // 注意：实际插入会在 updateSideWithState 中被特殊处理为插入到 local 索引
-        index_id = (slot == left_slot_id_) ? vsjoin_global_left_id_ : vsjoin_global_right_id_;
-    } else {
-        index_id = (slot == left_slot_id_) ? left_index_id_ : right_index_id_;
-    }
-    
+    const int index_id = (slot == left_slot_id_) ? left_index_id_ : right_index_id_;
+
     // 保存数据指针副本用于后续 join
     auto data_for_join = std::make_unique<VectorRecord>(*data_ptr);
     
@@ -1151,113 +943,10 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
     if (use_lockless_iq) {
         // ====== IQ 策略（无锁，适用于分区模式或单线程） ======
         //
-        // Task08: VSJoin logical partition routing
-        // - 通过 preferred partitioner（当前为 CentroidPartitioner）得到物理分区 physical_pid(们)
-        // - 映射为 logical_pid = physical_pid * V + v_idx，其中 v_idx 使用 uid 的 hash 计算
-        // - 再通过 AssignmentTable 将 logical_pid 映射到 physical subtask
-
-        if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-            auto preferred_partitioner = getPreferredPartitioner(
-                join_func_ ? join_func_->getDim() : strategy_config_.dimension,
-                static_cast<int>(context.getParallelism()));
-
-            // 临时禁用 Task08（Logical Partition Routing + AssignmentTable 负载均衡）。
-            // 目的：先验证“不负载均衡，仅依赖上游 partitioner 多播 + subtask 内 local/global index”是否能稳定通过集成测试。
-            //
-            // 语义：subtask 只查询/写入自己的分区数据，不跨分区探测。
-            // 因此这里将路由退化为：直接使用 partitioner 输出的 physical partitions（支持 multicast）映射为 subtask。
-            const size_t P = static_cast<size_t>(context.getParallelism());
-            std::vector<size_t> target_subtasks;
-
-            // VSJoin debug routing stats (enabled by env SAGEFLOW_VSJOIN_DEBUG_ROUTING=1)
-            const bool vsjoin_debug_routing = []() {
-                if (const char* v = std::getenv("SAGEFLOW_VSJOIN_DEBUG_ROUTING")) {
-                    return std::string(v) == "1";
-                }
-                return false;
-            }();
-            static std::atomic<uint64_t> vsjoin_route_events{0};
-            static std::atomic<uint64_t> vsjoin_route_total_targets{0};
-            static std::atomic<uint64_t> vsjoin_route_multicast_events{0};
-            static std::atomic<uint64_t> vsjoin_route_fallback_events{0};
-            static std::mutex vsjoin_route_mu;
-            static std::unordered_map<size_t, uint64_t> vsjoin_route_target_hist;
-
-            if (preferred_partitioner && preferred_partitioner->supportsMulticast()) {
-                auto physical_pids = preferred_partitioner->partitionMulti(record, P);
-                for (size_t pid : physical_pids) {
-                    target_subtasks.push_back(pid % P);
-                }
-                if (physical_pids.size() > 1) {
-                    vsjoin_route_multicast_events.fetch_add(1, std::memory_order_relaxed);
-                }
-            } else if (preferred_partitioner) {
-                target_subtasks.push_back(preferred_partitioner->partition(record, P) % P);
-            } else {
-                target_subtasks.push_back(subtask_index);
-                vsjoin_route_fallback_events.fetch_add(1, std::memory_order_relaxed);
-            }
-
-            std::sort(target_subtasks.begin(), target_subtasks.end());
-            target_subtasks.erase(std::unique(target_subtasks.begin(), target_subtasks.end()), target_subtasks.end());
-
-            if (target_subtasks.empty()) {
-                target_subtasks.push_back(subtask_index);
-                vsjoin_route_fallback_events.fetch_add(1, std::memory_order_relaxed);
-            }
-
-            // record routing stats (sampled)
-            vsjoin_route_events.fetch_add(1, std::memory_order_relaxed);
-            vsjoin_route_total_targets.fetch_add(target_subtasks.size(), std::memory_order_relaxed);
-            if (vsjoin_debug_routing) {
-                {
-                    std::lock_guard<std::mutex> lk(vsjoin_route_mu);
-                    for (size_t t : target_subtasks) {
-                        vsjoin_route_target_hist[t] += 1;
-                    }
-                }
-                const uint64_t n = vsjoin_route_events.load(std::memory_order_relaxed);
-                if (n == 1 || (n % 20000 == 0)) {
-                    // Print a compact snapshot periodically.
-                    uint64_t total_targets = vsjoin_route_total_targets.load(std::memory_order_relaxed);
-                    uint64_t mc = vsjoin_route_multicast_events.load(std::memory_order_relaxed);
-                    uint64_t fb = vsjoin_route_fallback_events.load(std::memory_order_relaxed);
-                    size_t nonzero = 0;
-                    uint64_t minc = std::numeric_limits<uint64_t>::max();
-                    uint64_t maxc = 0;
-                    {
-                        std::lock_guard<std::mutex> lk(vsjoin_route_mu);
-                        nonzero = vsjoin_route_target_hist.size();
-                        for (const auto& kv : vsjoin_route_target_hist) {
-                            minc = std::min(minc, kv.second);
-                            maxc = std::max(maxc, kv.second);
-                        }
-                    }
-                    if (minc == std::numeric_limits<uint64_t>::max()) {
-                        minc = 0;
-                    }
-                    double avg_targets = (n > 0) ? static_cast<double>(total_targets) / static_cast<double>(n) : 0.0;
-                    SAGEFLOW_LOG_INFO("VSJOIN_ROUTING",
-                        "p={} subtask={}/{} routed_records={} avg_targets={:.3f} multicast_events={} fallback_events={} active_targets={} min_per_target={} max_per_target={}",
-                        P, subtask_index, context.getParallelism(), n, avg_targets, mc, fb, nonzero, minc, maxc);
-                }
-            }
-
-            for (size_t target_subtask : target_subtasks) {
-                auto data_for_insert = std::make_unique<VectorRecord>(*data_ptr);
-                updateSideWithState(current_state, index_id, std::move(data_for_insert), now_time_stamp, slot, target_subtask);
-
-                executeJoinWithState(data_for_join.get(), opposite_state, slot, target_subtask, local_return_pool);
-            }
-        } else {
-            // 阶段1：Insert 当前记录到对应窗口和索引
-            updateSideWithState(
-                current_state, index_id, std::move(data_ptr), now_time_stamp, slot, subtask_index);
-
-            // 阶段2：Query 对侧窗口查找匹配
-            executeJoinWithState(data_for_join.get(), opposite_state, slot,
-                                subtask_index, local_return_pool);
-        }
+        updateSideWithState(
+            current_state, index_id, std::move(data_ptr), now_time_stamp, slot, subtask_index);
+        executeJoinWithState(data_for_join.get(), opposite_state, slot,
+                             subtask_index, local_return_pool);
     } else if (!force_qiq) {
         // ====== 共享策略 + 多线程：全局读写锁 + IQ 策略（Insert-Query）======
         // 
@@ -1279,7 +968,10 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
         {
             uint64_t insert_start = metrics_timestamp();
             uint64_t before_lock = metrics_timestamp();
+            auto native_write_start=NativeJoinBreakdown::level?NativeJoinBreakdown::now():0;
             std::unique_lock<std::shared_mutex> write_lock(join_rw_mutex_);
+            if(NativeJoinBreakdown::level)NativeJoinBreakdown::record(NativeJoinBreakdown::WriteAcquire,NativeJoinBreakdown::now()-native_write_start);
+            NativeJoinBreakdown::Timer native_write_hold(NativeJoinBreakdown::WriteHold);
             metrics_record_lock_wait(before_lock);
             updateSideWithState(
                 current_state, index_id, std::move(data_ptr), now_time_stamp, slot, subtask_index);
@@ -1293,7 +985,10 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
         {
             uint64_t q1_start = metrics_timestamp();
             uint64_t before_lock = metrics_timestamp();
+            auto native_read_start=NativeJoinBreakdown::level?NativeJoinBreakdown::now():0;
             std::shared_lock<std::shared_mutex> read_lock(join_rw_mutex_);
+            if(NativeJoinBreakdown::level)NativeJoinBreakdown::record(NativeJoinBreakdown::ReadAcquire,NativeJoinBreakdown::now()-native_read_start);
+            NativeJoinBreakdown::Timer native_read_hold(NativeJoinBreakdown::ReadHold);
             metrics_record_lock_wait(before_lock);
             query_window_size = opposite_state->size(subtask_index);
             executeJoinWithState(data_for_join.get(), opposite_state, slot, 
@@ -1313,7 +1008,10 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
         {
             uint64_t q1_start = metrics_timestamp();
             uint64_t before_lock = metrics_timestamp();
+            auto native_read_start=NativeJoinBreakdown::level?NativeJoinBreakdown::now():0;
             std::shared_lock<std::shared_mutex> read_lock(join_rw_mutex_);
+            if(NativeJoinBreakdown::level)NativeJoinBreakdown::record(NativeJoinBreakdown::ReadAcquire,NativeJoinBreakdown::now()-native_read_start);
+            NativeJoinBreakdown::Timer native_read_hold(NativeJoinBreakdown::ReadHold);
             metrics_record_lock_wait(before_lock);
             executeJoinWithState(data_for_join.get(), opposite_state, slot,
                                  subtask_index, local_return_pool);
@@ -1325,7 +1023,10 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
         {
             uint64_t insert_start = metrics_timestamp();
             uint64_t before_lock = metrics_timestamp();
+            auto native_write_start=NativeJoinBreakdown::level?NativeJoinBreakdown::now():0;
             std::unique_lock<std::shared_mutex> write_lock(join_rw_mutex_);
+            if(NativeJoinBreakdown::level)NativeJoinBreakdown::record(NativeJoinBreakdown::WriteAcquire,NativeJoinBreakdown::now()-native_write_start);
+            NativeJoinBreakdown::Timer native_write_hold(NativeJoinBreakdown::WriteHold);
             metrics_record_lock_wait(before_lock);
             updateSideWithState(
                 current_state, index_id, std::move(data_ptr), now_time_stamp, slot, subtask_index);
@@ -1337,7 +1038,10 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
         {
             uint64_t q2_start = metrics_timestamp();
             uint64_t before_lock = metrics_timestamp();
+            auto native_read_start=NativeJoinBreakdown::level?NativeJoinBreakdown::now():0;
             std::shared_lock<std::shared_mutex> read_lock(join_rw_mutex_);
+            if(NativeJoinBreakdown::level)NativeJoinBreakdown::record(NativeJoinBreakdown::ReadAcquire,NativeJoinBreakdown::now()-native_read_start);
+            NativeJoinBreakdown::Timer native_read_hold(NativeJoinBreakdown::ReadHold);
             metrics_record_lock_wait(before_lock);
             executeJoinWithState(data_for_join.get(), opposite_state, slot,
                                  subtask_index, local_return_pool);
@@ -1349,6 +1053,7 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
     // 发送 Join 结果
     {
         MetricsTimer t_emit(JoinMetrics::instance().emit_ns);
+        NativeJoinBreakdown::Timer native_emit(NativeJoinBreakdown::Emit);
         for (auto& p : local_return_pool) {
             Response out{ResponseType::Record, std::move(p.second)};
             collector.collect(std::make_unique<Response>(std::move(out)), p.first);
@@ -1369,6 +1074,34 @@ auto JoinOperator::apply(Response&& record, int slot, Collector& collector,
 void JoinOperator::initializeWithStrategyConfig(const RuntimeContext& context) {
     // 1. 验证配置
     JoinConfigValidator::throwIfInvalid(strategy_config_);
+    if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
+        const size_t workers = context.getParallelism();
+        const size_t owners = strategy_config_.vsjoin_local_shards == 0
+            ? workers : std::min(workers, strategy_config_.vsjoin_local_shards);
+        vsjoin_ = std::make_unique<VSJoinLayeredWindow>(strategy_config_, owners, join_func_->getWindowSize());
+        return;
+    }
+
+    if (strategy_config_.use_completed_watermarks && strategy_config_.window_state_type == WindowStateType::SHARED &&
+        (strategy_config_.algorithm == JoinAlgorithm::BRUTEFORCE || strategy_config_.algorithm == JoinAlgorithm::IVF || strategy_config_.algorithm == JoinAlgorithm::HNSW)) {
+        if (strategy_config_.similarity_mode == SimilarityMode::NORMALIZED) {
+            throw std::invalid_argument("shared join with completed watermarks uses exponential L2 similarity");
+        }
+        shared_join_ = std::make_unique<SharedJoinWindow>(strategy_config_, join_func_->getWindowSize());
+        return;
+    }
+
+    if (strategy_config_.use_completed_watermarks &&
+        (strategy_config_.algorithm == JoinAlgorithm::CLUSTERED_JOIN || strategy_config_.algorithm == JoinAlgorithm::S3J)) {
+        if (strategy_config_.similarity_mode == SimilarityMode::NORMALIZED) {
+            throw std::invalid_argument("partitioned join with completed watermarks uses exponential L2 similarity");
+        }
+        if (strategy_config_.algorithm == JoinAlgorithm::CLUSTERED_JOIN && strategy_config_.num_partitions <= 0) {
+            strategy_config_.num_partitions = static_cast<int>(context.getParallelism());
+        }
+        partitioned_join_ = std::make_unique<PartitionedJoinWindow>(strategy_config_, join_func_->getWindowSize());
+        return;
+    }
 
     SAGEFLOW_LOG_INFO("JOIN", "Initializing with strategy config: algorithm={} parallelism={}",
                      toString(strategy_config_.algorithm), context.getParallelism());
@@ -1430,41 +1163,7 @@ void JoinOperator::initializeWithStrategyConfig(const RuntimeContext& context) {
     left_index_id_ = components.left_index_id;
     right_index_id_ = components.right_index_id;
 
-    // ==================== VSJoin 专用：索引 ID 下发 ====================
-    if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-        // Task08: logical partitions = P * V
-        num_logical_partitions_ = static_cast<size_t>(context.getParallelism()) * virtual_nodes_per_partition_;
-        partition_assignment_ = std::make_unique<VSJoinPartitionAssignment>(num_logical_partitions_,
-                                                                            static_cast<size_t>(context.getParallelism()));
-        load_monitor_ = std::make_unique<VSJoinLoadMonitor>(static_cast<size_t>(context.getParallelism()));
-
-        vsjoin_global_left_id_ = components.global_left_id;
-        vsjoin_global_right_id_ = components.global_right_id;
-        vsjoin_local_left_ids_ = components.local_left_ids;
-        vsjoin_local_right_ids_ = components.local_right_ids;
-
-        auto* vsjoin_method = dynamic_cast<VSJoinMethod*>(join_method_.get());
-        if (vsjoin_method) {
-            vsjoin_method->setGlobalIndexIds(vsjoin_global_left_id_, vsjoin_global_right_id_);
-            vsjoin_method->setLocalIndexIds(vsjoin_local_left_ids_, vsjoin_local_right_ids_);
-            vsjoin_method->setWindowStates(left_state_.get(), right_state_.get());
-        }
-
-        SAGEFLOW_LOG_INFO("VSJOIN", "JoinOperator received index ids: global(L={}, R={}) local_sizes(L={}, R={})",
-                         vsjoin_global_left_id_, vsjoin_global_right_id_,
-                         vsjoin_local_left_ids_.size(), vsjoin_local_right_ids_.size());
-    }
-
-    // 5.1 启用索引插入/查询路径（用于 IVF/HNSW/HDR 等通过 ConcurrencyManager 管理索引的方法）
-    // 注意：BRUTEFORCE 使用 BruteForceBaseline，不依赖索引。
-    // 特殊处理：VSJoin 使用 vsjoin_global_* 和 vsjoin_local_* 索引
-    if (strategy_config_.algorithm == JoinAlgorithm::VSJOIN) {
-        use_index_ = (vsjoin_global_left_id_ != -1 && vsjoin_global_right_id_ != -1);
-        SAGEFLOW_LOG_INFO("VSJOIN", "use_index_={} (global_left={}, global_right={})",
-                         use_index_, vsjoin_global_left_id_, vsjoin_global_right_id_);
-    } else {
-        use_index_ = (left_index_id_ != -1 && right_index_id_ != -1);
-    }
+    use_index_ = (left_index_id_ != -1 && right_index_id_ != -1);
     // 5.2 设置 index_kind_（与字符串路径保持一致）
     switch (strategy_config_.algorithm) {
         case JoinAlgorithm::IVF:
@@ -1597,6 +1296,11 @@ std::unique_ptr<IPartitioner> JoinOperator::getPreferredPartitioner(
     // 根据 Join 配置返回适当的分区器
     
     if (use_strategy_config_) {
+        if (strategy_config_.use_completed_watermarks &&
+            (strategy_config_.algorithm == JoinAlgorithm::CLUSTERED_JOIN ||
+             strategy_config_.algorithm == JoinAlgorithm::S3J)) {
+            return std::make_unique<RoundRobinPartitioner>();
+        }
         switch (strategy_config_.algorithm) {
             case JoinAlgorithm::CLUSTERED_JOIN: {
                 // ClusteredJoin 使用 CentroidPartitioner
@@ -1644,30 +1348,11 @@ std::unique_ptr<IPartitioner> JoinOperator::getPreferredPartitioner(
                 return std::make_unique<CentroidPartitioner>(cp_config);
             }
             
-            case JoinAlgorithm::VSJOIN: {
-                // 临时方案：VSJoin 先复用 ClusteredJoin 的 CentroidPartitioner 以获得多播能力（multicast_k）。
-                // TODO(vsjoin): 实现 LSHPartitionerAdapter 的多播接口（supportsMulticast/partitionMulti + k），
-                // Issue URL: https://github.com/DataSysResearch/BriskFlow/issues/102
-                // 再切回 LSH 分区。
-                CentroidPartitioner::Config cp_config;
-                cp_config.num_partitions = (num_partitions > 0)
-                    ? num_partitions
-                    : strategy_config_.num_partitions;
-                cp_config.overlap_ratio = strategy_config_.clustered_overlap_ratio;
-                cp_config.dimension = (dimension > 0)
-                    ? dimension
-                    : strategy_config_.dimension;
-                cp_config.seed = 42;
-                cp_config.rebalance_threshold = strategy_config_.clustered_rebalance_threshold;
-                cp_config.multicast_k = strategy_config_.clustered_multicast_k;
-                cp_config.training_samples = static_cast<size_t>(strategy_config_.clustered_training_samples);
-                cp_config.enable_cold_start = strategy_config_.enable_cold_start;
+            case JoinAlgorithm::VSJOIN:
+                // Each event is delivered to exactly one owner. The owner probes
+                // all eligible Local shards and one pinned Global generation.
+                return std::make_unique<RoundRobinPartitioner>();
 
-                auto partitioner = std::make_unique<CentroidPartitioner>(cp_config);
-                partitioner->setMulticastEnabled(strategy_config_.clustered_multicast_enabled);
-                return partitioner;
-            }
-            
             case JoinAlgorithm::BRUTEFORCE:
             case JoinAlgorithm::IVF:
             case JoinAlgorithm::HNSW:

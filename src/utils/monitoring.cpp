@@ -46,12 +46,12 @@ void PerformanceMonitor::StopProfiling() {
 }
 
 void PerformanceMonitor::StartTimer() {
-  start_time_ = std::chrono::high_resolution_clock::now();
+  start_time_ = std::chrono::steady_clock::now();
   SAGEFLOW_LOG_INFO("MONITOR", "timer_started");
 }
 
 void PerformanceMonitor::StopTimer(const std::string &task_name) {
-  const auto end_time = std::chrono::high_resolution_clock::now();
+  const auto end_time = std::chrono::steady_clock::now();
   const auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end_time - start_time_).count();
   SAGEFLOW_LOG_INFO("MONITOR", "task_done name={} duration_ms={} ", task_name, duration);
 }

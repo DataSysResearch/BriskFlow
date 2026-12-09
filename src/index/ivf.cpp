@@ -1,3 +1,4 @@
+#include "utils/metrics/native_join_breakdown.h"
 #include "index/ivf.h"
 
 #include <algorithm>
@@ -54,7 +55,10 @@ Ivf::~Ivf() = default;
 
 void Ivf::rebuildIfNeeded(){
   // 关键：获取全局写锁，此期间所有其他读写操作都会被阻塞
+  auto native_lock_start=NativeJoinBreakdown::level?NativeJoinBreakdown::now():0;
   std::unique_lock<std::shared_mutex> lock(global_mutex_);
+  if(NativeJoinBreakdown::level)NativeJoinBreakdown::record(NativeJoinBreakdown::IvfRebuildAcquire,NativeJoinBreakdown::now()-native_lock_start);
+  NativeJoinBreakdown::Timer native_hold(NativeJoinBreakdown::IvfRebuildHold);
 
   if (needs_rebuild()) {
     // 调用内部的重建逻辑
@@ -118,6 +122,7 @@ void normalizeCentroid(char* centroid_data, int dim, int cluster_size) {
 } // namespace
 
 void Ivf::rebuildClustersInternal() {
+  NativeJoinBreakdown::Timer native_IvfRebuild(NativeJoinBreakdown::IvfRebuild);
   // 这个函数假定已经被外层的 rebuild() 方法用全局写锁保护
 
   // =======================================================================
@@ -472,9 +477,14 @@ auto Ivf::query_for_join(const VectorRecord &record,
   std::priority_queue<std::pair<double, int>> probe_indices;
   std::unordered_set<uint64_t> local_deleted_uids;
   {
+    auto native_begin=NativeJoinBreakdown::level?NativeJoinBreakdown::now():0;
     std::shared_lock<std::shared_mutex> lock(global_mutex_);
+    if(NativeJoinBreakdown::level)NativeJoinBreakdown::record(NativeJoinBreakdown::IvfQueryAcquire,NativeJoinBreakdown::now()-native_begin);
+    NativeJoinBreakdown::Timer native_hold(NativeJoinBreakdown::IvfQueryHold);
     // 如果有其他线程正在重建，则在此等待
-    rebuild_cv_.wait(lock, [this]{ return !is_rebuilding_.load(); });
+    native_hold.pause();
+    {NativeJoinBreakdown::Timer cv_timer(NativeJoinBreakdown::IvfCvWait);rebuild_cv_.wait(lock, [this]{ return !is_rebuilding_.load(); });}
+    native_hold.resume();
     if (centroids_.empty()) {
       return {};
     }
@@ -496,7 +506,10 @@ auto Ivf::query_for_join(const VectorRecord &record,
     // Copy the candidate list under lock to avoid race condition
     std::vector<uint64_t> candidate_ids_copy;
     {
+      auto native_begin=NativeJoinBreakdown::level?NativeJoinBreakdown::now():0;
       std::shared_lock<std::shared_mutex> list_lock(list_mutexes_[cluster_idx]);
+      if(NativeJoinBreakdown::level)NativeJoinBreakdown::record(NativeJoinBreakdown::IvfListAcquire,NativeJoinBreakdown::now()-native_begin);
+      NativeJoinBreakdown::Timer native_hold(NativeJoinBreakdown::IvfListHold);
       if (inverted_lists_.find(cluster_idx) != inverted_lists_.end()) {
         candidate_ids_copy = inverted_lists_.at(cluster_idx);
       }

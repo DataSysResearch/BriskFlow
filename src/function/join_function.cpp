@@ -60,3 +60,16 @@ auto sageFlow::JoinFunction::getWindowSize() const -> int64_t {
 auto sageFlow::JoinFunction::getStepSize() const -> int64_t {
   return threadSafeWindowL.getStepSize();
 }
+auto sageFlow::JoinFunction::setConstJoinFunc(ConstJoinFunc join_func) -> void {
+  const_join_func_ = std::move(join_func);
+}
+
+auto sageFlow::JoinFunction::hasConstJoinFunc() const -> bool {
+  return static_cast<bool>(const_join_func_);
+}
+
+auto sageFlow::JoinFunction::ExecuteConst(const VectorRecord& left, const VectorRecord& right)
+    -> std::unique_ptr<VectorRecord> {
+  if (!const_join_func_) return nullptr;
+  return const_join_func_(left, right);
+}
