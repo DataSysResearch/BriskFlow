@@ -1,0 +1,52 @@
+% Auto-generated from stage6_4family_summary.json (162 verified runs)
+% Requires \usepackage{booktabs, multirow}
+
+\begin{table*}[t]
+\centering
+\caption{End-to-End Comparison of Four Architectural Families Across Six Benchmark Suites (Precision=100\%, Duplicates=0 across all 162 runs).}
+\label{tab:4family_master}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrrrrrrr}
+\toprule
+\textbf{Family} & \textbf{Method} & \multicolumn{2}{c}{\textbf{S1: W=6K (P=16)}} & \multicolumn{2}{c}{\textbf{S2: 24K Act. (P=32)}} & \multicolumn{2}{c}{\textbf{S3: Churn (P=32)}} & \multicolumn{2}{c}{\textbf{S4: Skew+Drift (P=16)}} & \multicolumn{2}{c}{\textbf{S6: NVD-3K (P=32)}} & \multicolumn{2}{c}{\textbf{S6: NVD-9K (P=32)}} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}\cmidrule(lr){11-12}\cmidrule(lr){13-14}
+ & & Tput & Recall & Tput & Recall & Tput & Recall & Tput & Recall & Tput & Recall & Tput & Recall \\
+\midrule
+Shared & Shared-BF & 13.7K & 100.0\% & 10.7K & 100.0\% & 35.5K & 100.0\% & 16.0K & 100.0\% & 41.9K & 100.0\% & 20.9K & 100.0\% \\
+Shared & Shared-IVF & 42.1K & 99.72\% & 49.7K & 98.91\% & 61.2K & 99.66\% & 25.7K & 99.98\% & 60.4K & 93.73\% & 28.2K & 93.76\% \\
+Shared & Shared-HNSW & 30.3K & 99.31\% & 39.8K & 99.12\% & 26.4K & 99.50\% & 31.4K & 99.80\% & 20.8K & 96.40\% & 16.6K & 98.05\% \\
+\midrule
+Partitioned & ClusterJoin (Exact) & 29.6K & 100.0\% & 21.5K & 100.0\% & 78.5K & 100.0\% & 16.7K & 100.0\% & 43.1K & 100.0\% & 21.5K & 100.0\% \\
+Partitioned & ClusterJoin (Top-2) & 67.1K & 97.31\% & 83.2K & 93.53\% & 209.1K & 93.94\% & 26.4K & 99.21\% & \textbf{72.6K} & 84.48\% & 40.3K & 85.71\% \\
+Adaptive-Part & S3J (DEBS'23) & 22.0K & 100.0\% & 14.0K & 100.0\% & 26.0K & 100.0\% & 13.1K & 100.0\% & 17.3K & 100.0\% & 10.5K & 100.0\% \\
+\midrule
+VSJoin (Ours) & VSJoin-PDX (L1) & 102.8K & 100.0\% & 85.1K & 100.0\% & 202.9K & 100.0\% & 92.9K & 100.0\% & 64.1K & 100.0\% & 40.0K & 100.0\% \\
+VSJoin (Ours) & VSJoin-IVF-PDX (L2) & \textbf{169.7K} & 100.0\% & \textbf{156.3K} & 99.95\% & \textbf{216.3K} & 100.0\% & \textbf{137.9K} & 99.58\% & 69.9K & 99.75\% & \textbf{41.9K} & 97.49\% \\
+VSJoin (Ours) & VSJoin-Adaptive & 149.4K & 99.99\% & 135.3K & 100.0\% & 214.2K & 100.0\% & 136.4K & 99.77\% & 64.3K & 100.0\% & 41.7K & 97.73\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\begin{table}[t]
+\centering
+\caption{Multicore Scaling on Kunpeng-920 (SIFT-12K, $W=6\text{K}$, $\theta=0.96$). Throughput in K rec/s and Speedup $P=32 / P=1$.}
+\label{tab:4family_scaling}
+\begin{tabular}{lrrrrrrr}
+\toprule
+\textbf{Method} & \textbf{P=1} & \textbf{P=4} & \textbf{P=8} & \textbf{P=16} & \textbf{P=32} & \textbf{Speedup} & \textbf{R@P32} \\
+\midrule
+Shared-BF & 1.3 & 3.8 & 6.9 & 15.0 & 23.7 & 18.3$\times$ & 100.0\% \\
+Shared-IVF & 3.5 & 12.1 & 21.5 & 45.9 & 51.0 & 14.5$\times$ & 99.95\% \\
+Shared-HNSW & 2.2 & 8.1 & 15.1 & 28.2 & 45.2 & 20.4$\times$ & 99.54\% \\
+\midrule
+ClusterJoin (Exact) & 2.0 & 7.2 & 13.5 & 28.3 & 51.5 & 26.0$\times$ & 100.0\% \\
+ClusterJoin (Top-2) & 3.0 & 9.7 & 18.4 & 71.0 & 147.9 & 49.8$\times$ & 90.33\% \\
+S3J (DEBS'23) & 1.9 & 5.7 & 11.1 & 21.6 & 25.7 & 13.7$\times$ & 100.0\% \\
+\midrule
+VSJoin-PDX (L1) & 7.9 & 27.5 & 56.6 & 108.8 & 141.1 & 17.9$\times$ & 100.0\% \\
+VSJoin-IVF-PDX (L2) & 15.3 & 50.1 & 95.7 & 146.7 & \textbf{193.9} & 12.7$\times$ & 100.0\% \\
+VSJoin-Adaptive & 15.2 & 47.7 & 93.7 & 163.4 & 186.7 & 12.3$\times$ & 100.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}

@@ -1,0 +1,27 @@
+% Auto-generated Stage 7 VLDB/SIGMOD Gap-Closer Tables
+\begin{table*}[t]
+\centering
+\caption{Scalability to 100K Streams (50K--100K Active Windows), High-Dimensional LLM Embeddings (768D/1536D), and Cross-Architecture x86\_64 Verification (Precision=100\%, Duplicates=0 across all runs).}
+\label{tab:vldb_scale_highdim_x86}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llrrrrrrrrrr}
+\toprule
+\textbf{Family} & \textbf{Method} & \multicolumn{2}{c}{\textbf{100K: 50K Act. (ARM64)}} & \multicolumn{2}{c}{\textbf{100K: 100K Act. (ARM64)}} & \multicolumn{2}{c}{\textbf{768D LLM (ARM64)}} & \multicolumn{2}{c}{\textbf{1536D LLM (ARM64)}} & \multicolumn{2}{c}{\textbf{x86\_64 i7-12700KF (P=16)}} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-8}\cmidrule(lr){9-10}\cmidrule(lr){11-12}
+ & & Tput & Recall & Tput & Recall & Tput & Recall & Tput & Recall & Tput & Recall \\
+\midrule
+Shared & Shared-BF & 3.5K & 100.0\% & 1.6K & 100.0\% & 20.6K & 100.0\% & 14.4K & 100.0\% & 49.7K & 100.0\% \\
+Shared & Shared-IVF & 14.1K & 99.94\% & 9.8K & 99.95\% & 59.0K & 99.93\% & 38.3K & 100.0\% & 111.3K & 99.99\% \\
+Shared & Shared-HNSW & 26.9K & 99.76\% & 32.4K & 99.69\% & 17.2K & 99.69\% & 8.6K & 99.67\% & 29.1K & 99.69\% \\
+\midrule
+LF-Part & LF-ClusterJoin (Ex) & 7.6K & 100.0\% & 3.3K & 100.0\% & 25.6K & 100.0\% & 16.2K & 100.0\% & 62.7K & 100.0\% \\
+LF-Part & LF-ClusterJoin (k=2) & 33.5K & 93.46\% & 16.6K & 94.10\% & 58.0K & 99.98\% & 34.0K & 100.0\% & 116.4K & 96.65\% \\
+S3J (2-Lyr) & S3J (DEBS'23 2-Lyr) & 6.1K & 100.0\% & 3.2K & 100.0\% & 13.5K & 100.0\% & 7.4K & 100.0\% & 40.3K & 100.0\% \\
+\midrule
+VSJoin & VSJoin-PDX (L1) & 34.9K & 100.0\% & 17.0K & 100.0\% & \textbf{94.6K} & 100.0\% & 56.0K & 100.0\% & 197.5K & 100.0\% \\
+VSJoin & VSJoin-IVF-PDX (L2) & \textbf{78.6K} & 100.0\% & \textbf{53.3K} & 99.99\% & 66.7K & 100.0\% & \textbf{57.8K} & 100.0\% & 216.1K & 100.0\% \\
+VSJoin & VSJoin-Adaptive & 69.5K & 100.0\% & 41.6K & 100.0\% & \textbf{94.6K} & 100.0\% & 56.4K & 100.0\% & \textbf{220.2K} & 100.0\% \\
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
