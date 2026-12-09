@@ -10,7 +10,6 @@
 
 // Include general monitoring and metrics utilities
 #include "utils/monitoring.h"
-#include "utils/metrics/persistent_join_metrics.h"
 
 namespace sageFlow {
 
