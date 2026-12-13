@@ -24,7 +24,7 @@ for d in (128,768):
     for w,s,j,f in [(0,1,0,0),(1,3,6,1),(7,10,2,0),(30,1,10,0),(150,1,1,0)]:
         for theta in (1.,.86,float(score[0,2])):
             for p,bs,sync,sch in [(1,1,'bar','stripe'),(3,4,'pipe','cyclic'),(8,7,'pipe','queue'),(4,32,'pipe','stripe'),(8,1,'pipe','stripe')]:
-                for k,t in ([(0,1),(32,1),(64,0),(128,1)] if impl=='window' else [(128,2),(32,1),(128,0)]):
+                for k,t in ([(0,1),(32,1),(64,0),(128,1)] if impl=='window' else ([(128,2),(32,1),(128,0)] if impl!='elastic' else [(128,5),(32,3),(32,4),(64,1),(128,6),(128,7)])):
                     c=cfg('oracle',k,t,'feedback' if impl!='window' and bs in (1,32) else sch,sync,impl=impl,p=p,b=bs,w=w,s=s,j=j,f=f,theta=theta)
                     r=run(c,env=dict(os.environ,TRACE=str(out/'ticks'),STALL='1'))
                     z=np.loadtxt(out/'ticks',dtype=int);l=z[z[:,0]==0];rr=z[z[:,0]==1]

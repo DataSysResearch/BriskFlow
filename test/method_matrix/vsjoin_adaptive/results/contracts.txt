@@ -1,3 +1,5 @@
 PASS 600 FP64 pair sets and eligible counts including threshold ties
 PASS 450 FP64 pair sets and eligible counts including threshold ties
 PASS 450 FP64 pair sets and eligible counts including threshold ties
+PASS 900 FP64 pair sets and eligible counts including threshold ties
+PASS 18 forced-stall recurrent phase transitions with independent pair IDs 26285 eligible 3320246

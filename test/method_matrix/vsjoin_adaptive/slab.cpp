@@ -115,7 +115,13 @@ int main(int argc,char** v){
         ofstream z(file);for(int a:{0,1})for(int i=0;i<in[a].n;i++)z<<a<<' '<<i<<' '<<in[a].arrival[i]<<' '<<in[a].ts[i]<<'\n';
     }
     Basis basis(base,d,k);
-    bool adaptive=tail==2,feedback=sch=="feedback",sq=tail!=0,stream=sync=="pipe",queue=sch=="queue";
+    // Separate control build preserves the code shape of the earlier sweeps.
+#ifdef COMPARE_GUIDED
+    const bool guided=sch=="guided";
+#else
+    constexpr bool guided=false;
+#endif
+    bool adaptive=tail==2,feedback=sch=="feedback"||guided,sq=tail!=0,stream=sync=="pipe",queue=sch=="queue";
     require((stream||sync=="bar")&&(queue||feedback||sch=="stripe"||sch=="cyclic"),"mode");
     int span=W+2*J,cap=min(n,span)+3*B,epochs=(n+B-1)/B;
     Ring ring[2]={{cap,d,k,sq},{cap,d,k,sq}};
@@ -251,7 +257,7 @@ int main(int argc,char** v){
                 }
             };
             if(stall&&id==(e+1)%p&&e%5==0)for(int z=0;z<3000;z++)asm volatile("yield");
-            if(busy){
+            if(busy&&!guided){
                 int num[2];for(int a:{0,1})num[a]=m[a]?(len[a]+31)/32:0;
                 while(true){
                     int u=cursor[e%4].next.fetch_add(1,memory_order_relaxed);if(u>=num[0]+num[1])break;
@@ -259,7 +265,7 @@ int main(int argc,char** v){
                     scan(a,lo,min(last[a],lo+32));
                 }
             }else for(int a:{0,1})if(m[a]){
-                if(sch=="cyclic"){
+                if(sch=="cyclic"||(guided&&busy)){
                     for(int b=head[1-a]+id*8;b<last[a];b+=p*8)scan(a,b,min(b+8,last[a]));
                 }else scan(a,head[1-a]+len[a]*id/p,head[1-a]+len[a]*(id+1)/p);
             }
