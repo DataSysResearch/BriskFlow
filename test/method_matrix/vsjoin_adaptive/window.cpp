@@ -1,0 +1,190 @@
+// Bounded two-stream replay. Inputs and harness helpers shared with the frozen control.
+#include "common.h"
+#include <atomic>
+#include <memory>
+#include <cstdlib>
+
+// Orthonormal prefix with a checked Gram envelope. Project 8 coordinates at a time.
+struct Basis {
+    int d, k;
+    F w;
+    Basis(const string& path,int dim,int rank):d(dim),k(rank),w(size_t(d)*k) {
+        if(!k)return;
+        vector<double> a(w.size());
+        ifstream in(path+".basis",ios::binary);
+        in.read((char*)a.data(),a.size()*8); require(in.good(),"basis");
+        for(int i=0;i<k;i++){
+            double row=0;
+            for(int j=0;j<k;j++){
+                double z=0;
+                #pragma omp simd reduction(+:z)
+                for(int h=0;h<d;h++) z+=double(float(a[i*d+h]))*float(a[j*d+h]);
+                row+=abs(z-double(i==j));
+            }
+            require(row<.0001,"basis envelope");
+            for(int j=0;j<d;j++)w[(i/8*d+j)*8+i%8]=float(a[i*d+j]);
+        }
+    }
+    void encode(const float* x,uint8_t* out,int from,int to)const {
+        for(int i=from;i<to;i+=8){
+            const float* b=w.data()+i*d;
+            float32x4_t s[4]={},t[4]={};
+            for(int j=0;j<d;j+=4){
+                auto u=vld1q_f32(x+j);
+                #define ADD(L) s[L]=vfmaq_laneq_f32(s[L],vld1q_f32(b+8*L),u,L); t[L]=vfmaq_laneq_f32(t[L],vld1q_f32(b+8*L+4),u,L)
+                ADD(0); ADD(1); ADD(2); ADD(3);
+                #undef ADD
+                b+=32;
+            }
+            auto cv=[](float32x4_t* z){
+                auto f=vaddq_f32(vaddq_f32(z[0],z[1]),vaddq_f32(z[2],z[3]));
+                return vqmovn_s32(vcvtmq_s32_f32(vmulq_n_f32(f,256.f)));
+            };
+            auto z=vqmovn_s16(vcombine_s16(cv(s),cv(t)));
+            vst1_u8(out+i,veor_u8(vreinterpret_u8_s8(z),vdup_n_u8(128)));
+        }
+    }
+};
+static inline void quantize(const float* x,int d,float scale,uint8_t* dst){
+    for(int j=0;j<d;j+=8){
+        auto a=vqmovn_s32(vcvtmq_s32_f32(vmulq_n_f32(vld1q_f32(x+j),scale)));
+        auto b=vqmovn_s32(vcvtmq_s32_f32(vmulq_n_f32(vld1q_f32(x+j+4),scale)));
+        vst1_u8(dst+j,veor_u8(vreinterpret_u8_s8(vqmovn_s16(vcombine_s16(a,b))),vdup_n_u8(128)));
+    }
+}
+// Fixed size test for resident prefixes. The fallback is also used for short vectors.
+static inline unsigned distance8(const uint8_t* a,const uint8_t* b,int n){
+    uint32x4_t s={},t={},u={},v={};int i=0;
+    for(;i+64<=n;i+=64){
+        s=step16(a+i,b+i,s);t=step16(a+i+16,b+i+16,t);
+        u=step16(a+i+32,b+i+32,u);v=step16(a+i+48,b+i+48,v);
+    }
+    if(i<n){s=step16(a+i,b+i,s);t=step16(a+i+16,b+i+16,t);}
+    return vaddvq_u32(vaddq_u32(vaddq_u32(s,t),vaddq_u32(u,v)));
+}
+struct Ring {
+    F x;Bytes raw,pr;vector<int> ts;
+    Ring(int cap,int d,int k,bool sq):x(size_t(cap)*d),raw(sq?size_t(cap)*d:0),pr(size_t(cap)*k),ts(cap){}
+};
+struct alignas(128) Lane {
+    atomic<int> ready{0};
+    vector<U> hits;
+    U pairs=0,keep=0,slow=0,full=0,wait=0,work=0,writes=0;
+};
+struct alignas(128) Cursor { atomic<int> next{0}; };
+int main(int argc,char** v){
+    require(argc==15,"prefix output n P B W stride jitter theta flip rank tail schedule sync");
+    string base=v[1],sch=v[13],sync=v[14];
+    int n=stoi(v[3]),p=stoi(v[4]),B=stoi(v[5]),W=stoi(v[6]),stride=stoi(v[7]),J=stoi(v[8]);
+    double th=stod(v[9]),rad=-10*log(th);
+    int flip=stoi(v[10]),k=stoi(v[11]),tail=stoi(v[12]);
+    require(n>=1&&n<=1000000&&p>0&&p<=64&&B>0&&B<=1024&&W>=0&&W<=1000000&&J>=0&&J<=10000&&stride>=1&&th>=.5&&th<=1,"args");
+    Data in[2]={{base+"_left.bin",n,1,J,12,false},{base+"_right.bin",n,stride,J,13,bool(flip)}};
+    int d=in[0].d;require(in[0].n==n&&d==in[1].d&&k>=0&&k<=min(d,256)&&k%32==0,"shape");
+    if(const char* file=getenv("TRACE")){
+        ofstream z(file);for(int a:{0,1})for(int i=0;i<in[a].n;i++)z<<a<<' '<<i<<' '<<in[a].arrival[i]<<' '<<in[a].ts[i]<<'\n';
+    }
+    Basis basis(base,d,k);
+    bool sq=tail!=0,stream=sync=="pipe",queue=sch=="queue";
+    require((stream||sync=="bar")&&(queue||sch=="stripe"||sch=="cyclic"),"mode");
+    int span=W+2*J,cap=min(n,span)+3*B,epochs=(n+B-1)/B;
+    Ring ring[2]={{cap,d,k,sq},{cap,d,k,sq}};
+    int scale=d==128?256:512;
+    unsigned cr=unsigned(ceil((rad*rad+.000001)*scale*scale));
+    // For d<=4096, k<=256 the 4-way FMA reduction's l2 error for both
+    // unit inputs is bounded by 2*sqrt(k)*gamma_(d/4+2) < .0021.
+    unsigned cp=unsigned(ceil(pow(rad*1.0001+.0022,2)*65536));
+    float fp=float(rad*rad+.001);
+    vector<Lane> lane(p);vector<Cursor> cursor(epochs);
+    vector<U> ends(size_t(epochs)*p),starts(epochs);bool stall=getenv("STALL")!=nullptr;U begin=ns();
+    #pragma omp parallel num_threads(p)
+    {
+        int id=omp_get_thread_num();auto& me=lane[id];
+        cpu_set_t mask;CPU_ZERO(&mask);CPU_SET(id,&mask);
+        if(omp_get_num_threads()!=p||sched_setaffinity(0,sizeof(mask),&mask))abort();
+        int head[2]={},end[2]={};
+        for(int e=0;e<epochs;e++){
+            if(!id)starts[e]=ns();
+            int tick=e*B,start[2]={end[0],end[1]},m[2];
+            for(int a:{0,1}){
+                auto& z=in[a];
+                while(head[a]<end[a]&&z.arrival[head[a]]<tick-span)++head[a];
+                while(end[a]<z.n&&z.arrival[end[a]]<tick+B)++end[a];
+                m[a]=end[a]-start[a];
+            }
+            for(int l=id;l<m[0]+m[1];l+=p){
+                int a=l>=m[0],i=start[a]+l-a*m[0],r=i%cap;
+                auto& z=ring[a];const float* x=in[a].x.data()+size_t(i)*d;
+                memcpy(z.x.data()+size_t(r)*d,x,d*sizeof(float));z.ts[r]=in[a].ts[i];
+                if(k)basis.encode(x,z.pr.data()+r*k,0,k);
+                if(sq)quantize(x,d,scale,z.raw.data()+size_t(r)*d);
+                me.writes+=k+(sq?d:0);
+            }
+            if(stall&&id==e%p&&e%3==0)for(int z=0;z<1000;z++)asm volatile("yield");
+            U wait0=ns();
+            // A lane may publish e+1 while another still probes e, but cannot
+            // publish e+2 until every lane reached e+1. Extra ring slots protect e.
+            if(stream){
+                me.ready.store(e+1,memory_order_release);
+                for(int j=1;j<p;j++)while(lane[(id+j)%p].ready.load(memory_order_acquire)<e+1)asm volatile("yield");
+            }else{
+                #pragma omp barrier
+            }
+            me.wait+=ns()-wait0;
+            // New left owns the diagonal. New right only probes old left.
+            int last[2]={end[1],start[0]},len[2]={last[0]-head[1],last[1]-head[0]};
+            auto scan=[&](int a,int lo,int hi){
+                auto& q=ring[a];auto& y=ring[1-a];
+                for(int b=lo;b<hi;){
+                    int from=b%cap,count=min({32,hi-b,cap-from});
+                    for(int i=start[a];i<end[a];i++){
+                        int r=i%cap;const float* x=q.x.data()+size_t(r)*d;
+                        for(int j=from;j<from+count;j++){
+                            if(abs(q.ts[r]-y.ts[j])>W)continue;
+                            ++me.pairs;
+                            if(k&&distance8(q.pr.data()+r*k,y.pr.data()+j*k,k)>cp)continue;
+                            ++me.keep;
+                            if(sq&&reject(q.raw.data()+size_t(r)*d,y.raw.data()+size_t(j)*d,d,cr,64))continue;
+                            ++me.slow;
+                            const float* z=y.x.data()+size_t(j)*d;
+                            if(raw_reject(x,z,d,fp))continue;
+                            ++me.full;
+                            int other=b+j-from;
+                            if(verify(x,z,d,th))me.hits.push_back((U(1+(a?other:i))<<32)+1000000000ULL+(a?i:other));
+                        }
+                    }
+                    b+=count;
+                }
+            };
+            if(stall&&id==(e+1)%p&&e%5==0)for(int z=0;z<3000;z++)asm volatile("yield");
+            if(queue){
+                int num[2];for(int a:{0,1})num[a]=m[a]?(len[a]+31)/32:0;
+                while(true){
+                    int u=cursor[e].next.fetch_add(1,memory_order_relaxed);if(u>=num[0]+num[1])break;
+                    int a=u>=num[0],lo=head[1-a]+(u-a*num[0])*32;
+                    scan(a,lo,min(last[a],lo+32));
+                }
+            }else for(int a:{0,1})if(m[a]){
+                if(sch=="cyclic"){
+                    for(int b=head[1-a]+id*8;b<last[a];b+=p*8)scan(a,b,min(b+8,last[a]));
+                }else scan(a,head[1-a]+len[a]*id/p,head[1-a]+len[a]*(id+1)/p);
+            }
+            ends[size_t(id)*epochs+e]=ns();
+            if(!stream){
+                U t=ns();
+                #pragma omp barrier
+                me.wait+=ns()-t;
+            }
+        }
+    }
+    U elapsed=ns()-begin;vector<U> hits,lat;U pairs=0,keep=0,slow=0,full=0,wait=0,writes=0;
+    for(auto& z:lane){hits.insert(hits.end(),z.hits.begin(),z.hits.end());pairs+=z.pairs;keep+=z.keep;slow+=z.slow;full+=z.full;wait+=z.wait;writes+=z.writes;}
+    for(int e=0;e<epochs;e++){
+        U done=0;for(int l=0;l<p;l++)done=max(done,ends[size_t(l)*epochs+e]);
+        lat.push_back(done-starts[e]);
+    }
+    sort(hits.begin(),hits.end());sort(lat.begin(),lat.end());
+    require(adjacent_find(hits.begin(),hits.end())==hits.end(),"duplicate");
+    ofstream out(v[2],ios::binary);out.write((char*)hits.data(),8*hits.size());out.close();require(out.good(),"output");
+    cout<<n+in[1].n<<' '<<elapsed<<' '<<lat[lat.size()*99/100]<<' '<<hits.size()<<' '<<pairs<<' '<<keep<<' '<<slow<<' '<<full<<' '<<wait<<' '<<writes<<' '<<cap<<endl;
+}
