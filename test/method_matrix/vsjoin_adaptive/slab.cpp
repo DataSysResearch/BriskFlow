@@ -66,6 +66,9 @@ struct Ring {
     F x;Bytes raw,pr;vector<int> ts,depth,run;
     Ring(int cap,int d,int k,bool sq):x(size_t(cap)*d),raw(sq?size_t(cap)*d:0),pr(size_t(cap)*k),ts(cap),depth(cap),run(cap){}
 };
+#ifdef VS_PACKED
+#include "index/packed.h"
+#endif
 struct alignas(128) Lane {
     atomic<int> ready{0};
     vector<U> hits;
@@ -124,6 +127,19 @@ int main(int argc,char** v){
     bool adaptive=tail==2,feedback=sch=="feedback"||guided,sq=tail!=0,stream=sync=="pipe",queue=sch=="queue";
     require((stream||sync=="bar")&&(queue||feedback||sch=="stripe"||sch=="cyclic"),"mode");
     int span=W+2*J,cap=min(n,span)+3*B,epochs=(n+B-1)/B;
+#ifdef VS_PACKED
+    int mode=stoi(getenv("PACK_MODE")?getenv("PACK_MODE"):"1");
+    bool eager=getenv("PACK_EAGER"),cyclicTiles=getenv("PACK_CYCLIC"),rowDot=getenv("PACK_ROW");
+    int only=getenv("PACK_ONLY")?stoi(getenv("PACK_ONLY")):-1;
+    auto rows=[&](int a){return rowDot||(only>=0&&only!=a);};
+    int age=stoi(getenv("PACK_AGE")?getenv("PACK_AGE"):"0");
+    require(!adaptive&&k>0&&sq&&sch=="stripe"&&age>=0&&mode>=0&&mode<=2,"packed config");
+    require((!rowDot&&only<0)||mode==1,"row dot");
+    cap=(cap+63)/16*16;
+    Packed pack[2]={{cap,k,age,mode},{cap,k,age,mode}};
+    vector<unsigned> norm[2]={vector<unsigned>(cap),vector<unsigned>(cap)};
+    unsigned wide=unsigned(ceil(pow((rad*1.0001+.0022)*256+sqrt(double(k)),2)));
+#endif
     Ring ring[2]={{cap,d,k,sq},{cap,d,k,sq}};
     int scale=d==128?256:512;
     unsigned cr=unsigned(ceil((rad*rad+.000001)*scale*scale));
@@ -140,6 +156,9 @@ int main(int argc,char** v){
         int id=omp_get_thread_num();auto& me=lane[id];
         cpu_set_t mask;CPU_ZERO(&mask);CPU_SET(id,&mask);
         if(omp_get_num_threads()!=p||sched_setaffinity(0,sizeof(mask),&mask))abort();
+#ifdef VS_PACKED
+        int previous[2]={};
+#endif
         int head[2]={},end[2]={},rank=adaptive?0:k,hold=0;
         for(int e=0;e<epochs;e++){
             if(!id)starts[e]=ns();
@@ -150,6 +169,12 @@ int main(int argc,char** v){
                 while(end[a]<z.n&&z.arrival[end[a]]<tick+B)++end[a];
                 m[a]=end[a]-start[a];
             }
+#ifdef VS_PACKED
+            for(int a:{0,1}){
+                if(!eager&&!rows(a))pack[a].publish(ring[a],previous[a],start[a],head[a],cap,id,p);
+                previous[a]=start[a];
+            }
+#endif
             bool pilot=adaptive&&e%32==0&&end[1]>head[1];
             auto* now=sample.data()+p*(e%4);
             if(pilot){
@@ -165,6 +190,18 @@ int main(int argc,char** v){
                 auto& z=ring[a];const float* x=in[a].x.data()+size_t(i)*d;
                 memcpy(z.x.data()+size_t(r)*d,x,d*sizeof(float));z.ts[r]=in[a].ts[i];
                 if(depth)basis.encode(x,z.pr.data()+r*k,0,depth);
+#ifdef VS_PACKED
+                if(eager&&!rows(a)){
+                    for(int h=0;h<k;h+=4)
+                        memcpy(pack[a].z.data()+(r/16*16)*k+h*16+(r%16)*4,z.pr.data()+r*k+h,4);
+                }
+                if(mode){
+                    uint32x4_t acc={};
+                    for(int j=0;j<k;j+=16){auto u=vld1q_u8(z.pr.data()+r*k+j);acc=vdotq_u32(acc,u,u);}
+                    norm[a][r]=vaddvq_u32(acc);
+                    if(eager&&!rows(a))pack[a].sums[r]=norm[a][r];
+                }
+#endif
                 if(adaptive){z.depth[r]=depth;z.run[r]=end[a];}
                 if(sq)quantize(x,d,scale,z.raw.data()+size_t(r)*d);
                 me.writes+=depth+(sq?d:0);
@@ -204,6 +241,12 @@ int main(int argc,char** v){
                 auto& q=ring[a];auto& y=ring[1-a];
                 for(int b=lo;b<hi;){
                     int from=b%cap,count=min({32,hi-b,cap-from});
+#ifdef VS_PACKED
+                    auto& tile=pack[1-a];
+                    bool sealed=b+16<=tile.boundary(eager?end[1-a]:start[1-a])&&count>=16&&b%16==0;
+                    if(sealed)count=16;
+                    else if(b%16)count=min(count,16-b%16);
+#endif
                     // Each cohort records its exclusive run end at publication.
                     // Resolve the common prefix and time interior once per rectangle.
                     if(adaptive)count=min(count,y.run[from]-b);
@@ -221,6 +264,36 @@ int main(int argc,char** v){
                         int other=b+j-from;
                         if(verify(x,z,d,th))me.hits.push_back((U(1+(a?other:i))<<32)+1000000000ULL+(a?i:other));
                     };
+#ifdef VS_PACKED
+                    if(sealed&&interior){
+                        me.pairs+=U(16)*m[a];
+                        auto group=[&]<int R,bool Dot>(){
+                            for(int i=start[a];i<end[a];++i){
+                                int r=i%cap;auto* u=q.pr.data()+r*k;
+                                unsigned bits=0;
+                                if(rows(1-a)){
+                                    for(int j=0;j<16;j++){
+                                        auto* v=y.pr.data()+(from+j)*k;uint32x4_t prod={};
+                                        for(int h=0;h<R;h+=16)prod=vdotq_u32(prod,vld1q_u8(u+h),vld1q_u8(v+h));
+                                        unsigned dd=norm[a][r]+norm[1-a][from+j]-2*vaddvq_u32(prod);
+                                        bits|=unsigned(dd<=wide)<<j;
+                                    }
+                                }else bits=tile.filter<R,Dot>(u,from,norm[a][r],Dot?wide:cp);
+                                while(bits){int j=__builtin_ctz(bits);bits&=bits-1;
+                                    if(mode==2&&distance8(u,y.pr.data()+(from+j)*k,R)>cp)continue;
+                                    refine(i,r,from+j);
+                                }
+                            }
+                        };
+                        switch(k){
+                            #define GROUP(N) case N:if(mode)group.template operator()<N,true>();else group.template operator()<N,false>();break
+                            GROUP(32);GROUP(64);GROUP(96);GROUP(128);GROUP(160);GROUP(192);GROUP(224);GROUP(256);
+                            #undef GROUP
+                            default:abort();
+                        }
+                        b+=count;continue;
+                    }
+#endif
                     if(interior&&qk){
                         me.pairs+=U(count)*m[a];
                         // Keep the common path branch-free until candidate compaction.
@@ -265,6 +338,18 @@ int main(int argc,char** v){
                     scan(a,lo,min(last[a],lo+32));
                 }
             }else for(int a:{0,1})if(m[a]){
+#ifdef VS_PACKED
+                int first=head[1-a]/16*16,blocks=(last[a]-first+15)/16;
+                if(cyclicTiles){
+                    for(int b=first+16*id;b<last[a];b+=16*p)
+                        scan(a,max(head[1-a],b),min(b+16,last[a]));
+                    continue;
+                }
+                int lo=max(head[1-a],first+16*(blocks*id/p));
+                int hi=min(last[a],first+16*(blocks*(id+1)/p));
+                if(lo<hi)scan(a,lo,hi);
+                continue;
+#endif
                 if(sch=="cyclic"||(guided&&busy)){
                     for(int b=head[1-a]+id*8;b<last[a];b+=p*8)scan(a,b,min(b+8,last[a]));
                 }else scan(a,head[1-a]+len[a]*id/p,head[1-a]+len[a]*(id+1)/p);
